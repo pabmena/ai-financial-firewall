@@ -15,20 +15,22 @@
 
 AI Financial Firewall is planned as an on-chain treasury protection protocol on Cardano designed to enforce cumulative authorized outflow boundaries, separate operational and renewal authorities, preserve financial conservation invariants, and pair deterministic on-chain enforcement with non-custodial risk monitoring.
 
-## Initial Status (Project Initialization Baseline)
+## Current Status (Core Protocol Certified on Local Devnet — RUN005)
 
-This repository is currently at its **official initialization baseline**, generated with `cardano-init` and `ContractsLibrary`:
-
-- **Completed in initialization:**
-  - Official scaffold generated via `cardano-init v0.6.1` (`--on-chain aiken --off-chain meshjs --devnet yaci --contracts-library`).
-  - First commit (`5113cf7cf8dbda8f0d95b4430e858b47020b8806`) preserved untouched.
-  - `just build` verified (Aiken Plutus v3 blueprint + TypeScript MeshJS off-chain bundle).
-  - `just test` verified (7/7 Aiken unit tests, 9/9 MeshJS unit tests, and Yaci DevKit local Devnet E2E integration test for the baseline `GiftCard` + `Settings` scaffold).
+- **Completed and verified:**
+  - Official scaffold generated via `cardano-init v0.6.1` (`--on-chain aiken --off-chain meshjs --devnet yaci --contracts-library`); first commit (`5113cf7cf8dbda8f0d95b4430e858b47020b8806`) preserved untouched.
+  - Core architecture, financial invariants (`INV01`–`INV10`), threat model, and ADR documented under [`spec/`](spec/).
+  - Plutus V3 single-script multivalidator (`on-chain/validators/financial_firewall.ak` + modular domain libraries under `on-chain/lib/financial_firewall/`) implementing authenticated state NFT, MAOB enforcement, independent roles (`Operator`, `Renewal Authority`, `Recovery Authority`), non-regenerating `Deposit`, independent `RenewBudget`, terminal `Recover`/`BurnVault`, and effective `ContractsLibrary` integration (`contracts_library/authorization.is_authorized` + `Settings` pause gate on ordinary `Spend`).
+  - Off-chain MeshJS v2 transaction builders and unit tests under `off-chain/src/firewall/`.
+  - `just build` verified (`0` errors, `0` warnings; 7 compiled Plutus V3 validators bundled).
+  - `just test` verified (`53/53` Aiken tests including `46` Financial Firewall unit & adversarial checks, `12/12` MeshJS unit tests, and full live Yaci DevKit Devnet E2E certification for the `1,000 ADA / 100 ADA MAOB` lifecycle, phase-2 script rejections, phase-1 UTxO contention test, ContractsLibrary `Settings` pause, and terminal recovery).
 - **Not yet implemented (planned for subsequent development phases):**
-  - Custom AI Financial Firewall treasury validators and protocol tests.
-  - Cardano Preprod deployment (script addresses and policy IDs will be published once deployed).
-  - Preprod frontend application and `.env.example` provider configuration.
+  - Cardano Preprod deployment (deployed script addresses and policy IDs will be published here once executed).
+  - Preprod frontend application runnable with a single command.
   - Non-custodial AI Risk Sentinel and evaluation components.
+  - Business pitch PDF.
+
+> **Security Note:** Hackathon QA and Devnet E2E verification validate protocol invariants against defined test suites; they do not substitute for an independent third-party Mainnet security audit.
 
 ## Official Tooling & Verified Baseline
 
