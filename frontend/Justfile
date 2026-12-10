@@ -1,0 +1,20 @@
+# Frontend — Enterprise Treasury Protection Console
+set fallback := true
+
+install:
+    npm install
+
+dev:
+    npm run dev
+
+build:
+    npm run build
+
+test:
+    npm run test
+
+e2e:
+    npm run test:e2e
+
+clean:
+    rm -rf dist playwright-report test-results

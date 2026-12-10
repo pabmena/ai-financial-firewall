@@ -33,6 +33,27 @@ test-integration:
     @echo '{{BOLD + CYAN}}▶ devnet · integration test · Yaci DevKit{{NORMAL}}'
     @just -f devnet/Justfile test
 
+# --- Frontend (Enterprise Treasury Protection Console) ---
+frontend: build-off-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · starting · Enterprise Treasury Protection Console{{NORMAL}}'
+    @if [ ! -d frontend/node_modules ]; then (cd frontend && npm install); fi
+    @just -f frontend/Justfile dev
+
+frontend-build: build-off-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · building · React + Vite{{NORMAL}}'
+    @if [ ! -d frontend/node_modules ]; then (cd frontend && npm install); fi
+    @just -f frontend/Justfile build
+
+frontend-test: build-off-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · testing · Vitest{{NORMAL}}'
+    @if [ ! -d frontend/node_modules ]; then (cd frontend && npm install); fi
+    @just -f frontend/Justfile test
+
+frontend-e2e: build-off-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · e2e · Playwright{{NORMAL}}'
+    @if [ ! -d frontend/node_modules ]; then (cd frontend && npm install); fi
+    @just -f frontend/Justfile e2e
+
 # --- Aggregate tasks ---
 build: build-on-chain build-off-chain
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'

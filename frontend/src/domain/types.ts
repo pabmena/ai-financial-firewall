@@ -1,0 +1,318 @@
+export type NavSection =
+  | "overview"
+  | "operations"
+  | "policies"
+  | "sentinel"
+  | "audit"
+  | "about";
+
+export type AuthorityRole =
+  | "OPERATOR"
+  | "RENEWAL_AUTHORITY"
+  | "RECOVERY_AUTHORITY"
+  | "SETTINGS_AUTHORITY"
+  | "UNPRIVILEGED"
+  | "READ_ONLY";
+
+export type ReviewState =
+  | "READY_FOR_SIGNATURE"
+  | "BLOCKED_BY_POLICY"
+  | "INVALID_AUTHORITY"
+  | "INSUFFICIENT_BUDGET"
+  | "PROTOCOL_PAUSED"
+  | "STALE_STATE"
+  | "EVALUATION_FAILED"
+  | "PROVIDER_UNAVAILABLE";
+
+export type TxLifecycleStage =
+  | "Draft"
+  | "Preflight"
+  | "Awaiting Signature"
+  | "Signed"
+  | "Submitted"
+  | "Confirmed"
+  | "Rejected"
+  | "Expired"
+  | "Confirmation Unknown";
+
+export interface VaultRolesPublic {
+  operatorKeyHash: string;
+  renewalAuthorityKeyHash: string;
+  recoveryAuthorityKeyHash: string;
+  recoveryDestinationAddress: string;
+}
+
+export interface LiveVaultData {
+  ok: boolean;
+  stale: boolean;
+  fetchedAtUtc: string;
+  network: "preprod" | "devnet";
+  networkMagic: number;
+  source: string;
+  demoVault: {
+    active: boolean;
+    status: "ACTIVE" | "CLOSED";
+    policyId: string;
+    scriptHash: string;
+    vaultAddress: string;
+    stateAssetUnit: string;
+    utxoRef: string | null;
+    capitalLovelace: string;
+    initialBudgetLovelace: string;
+    remainingBudgetLovelace: string;
+    authorizationEpoch: string;
+    stateVersion: string;
+    ordinaryExposureLovelace: string;
+    capitalOutsideBudgetLovelace: string;
+    roles: VaultRolesPublic;
+    manifestVerification: {
+      ok: boolean;
+      checks: {
+        networkGateOk: boolean;
+        derivedPolicyMatches: boolean;
+        derivedAddressMatches: boolean;
+        derivedAssetUnitMatches: boolean;
+        onChainStateMatchesStatus: boolean;
+      };
+      errors: string[];
+    };
+  };
+  settings: {
+    policyId: string;
+    tokenNameHex: string;
+    scriptAddress: string;
+    authKeyHash: string;
+    applyDelayMs: number;
+    utxoRef: string | null;
+    paused: boolean | null;
+    status: "OPERATIONAL" | "PAUSED" | "UNKNOWN";
+    manifestVerification: { ok: boolean; errors: string[] };
+  };
+  certificationVault: {
+    status: "CLOSED" | "ACTIVE";
+    policyId: string;
+    vaultAddress: string;
+    manifestVerification: { ok: boolean; errors: string[] };
+  };
+}
+
+export interface NetworkStatusData {
+  ok: boolean;
+  network: "preprod" | "devnet";
+  networkMagic: number;
+  networkId: number;
+  providerKind: "koios" | "blockfrost" | "yaci";
+  source: string;
+  verifiedAtUtc: string;
+  tip: {
+    hash: string;
+    epoch: number;
+    height: number;
+    slot: number;
+    timeSec: number;
+    era?: string;
+  };
+}
+
+export interface ManifestsAuditPayload {
+  ok: boolean;
+  source: string;
+  settings: {
+    policyId: string;
+    tokenNameHex: string;
+    scriptAddress: string;
+    authKeyHash: string;
+    applyDelayMs: number;
+    launchTxHash: string;
+    status: string;
+    representativeTxs: Record<string, string>;
+  };
+  certificationVault: {
+    policyId: string;
+    scriptHash: string;
+    vaultAddress: string;
+    stateAssetUnit: string;
+    sourceCommit: string;
+    blueprintSha256: string;
+    unparameterizedScriptHash: string;
+    initialCapitalLovelace: string;
+    initialBudgetLovelace: string;
+    initializationTxHash: string;
+    status: string;
+    roles: VaultRolesPublic;
+    representativeTxs: Record<string, string>;
+  };
+  demoVault: {
+    policyId: string;
+    scriptHash: string;
+    vaultAddress: string;
+    stateAssetUnit: string;
+    sourceCommit: string;
+    blueprintSha256: string;
+    unparameterizedScriptHash: string;
+    initialCapitalLovelace: string;
+    initialBudgetLovelace: string;
+    initializationTxHash: string;
+    status: string;
+    roles: VaultRolesPublic;
+    representativeTxs: Record<string, string>;
+  };
+  certificationJourney: Array<{
+    step: number;
+    operation: string;
+    epoch: number;
+    deltaAda: string;
+    capitalAfterAda: string;
+    maobAfterAda: string;
+    status: "CONFIRMED" | "REJECTED_PHASE2_NOT_SUBMITTED";
+    txHash: string | null;
+  }>;
+  reconciliationEquation: {
+    initialCapitalAda: number;
+    depositAda: number;
+    epoch1SpentAda: number;
+    epoch2SpentAda: number;
+    terminalRecoveredAda: number;
+    remainingVaultAda: number;
+    discrepancyLovelace: string;
+    formula: string;
+  };
+  historicalRuns: {
+    run005: Record<string, string | number>;
+    run006: Record<string, string | number>;
+  };
+}
+
+export interface CollateralCheckResult {
+  ok: boolean;
+  checkedAtUtc: string;
+  network: "preprod" | "devnet";
+  address: string;
+  totalBalanceLovelace: string;
+  utxoRefs: string[];
+  collateral: {
+    ok: boolean;
+    reason: string | null;
+    selectedCollateralRef: string | null;
+    selectedCollateralLovelace: string;
+    operationalBalanceLovelace: string;
+    pureAdaUtxoCount: number;
+    totalUtxoCount: number;
+    hasDedicatedRecommendedCollateral: boolean;
+  };
+}
+
+export interface WalletSession {
+  connected: boolean;
+  walletKey: string | null;
+  walletName: string;
+  networkId: number | null;
+  mainnetBlocked: boolean;
+  networkMismatchReason: string | null;
+  address: string | null;
+  paymentKeyHash: string | null;
+  utxoCount: number;
+  utxoRefs: string[];
+  collateralCount: number;
+  collateralCheck: CollateralCheckResult | null;
+  authorityRole: AuthorityRole;
+  isTestDouble?: boolean;
+}
+
+export interface TransactionReviewPayload {
+  operation: "spend" | "deposit" | "renew_budget" | "recover" | "create_vault" | "settings_pause" | "settings_unpause";
+  operationLabel: string;
+  reviewState: ReviewState;
+  requiredAuthority: AuthorityRole;
+  connectedAuthority: AuthorityRole;
+  amountLovelace: string;
+  recipientAddress?: string;
+  vaultAddress: string;
+  vaultUtxoRef?: string | null;
+  capitalBeforeLovelace: string;
+  capitalProjectedLovelace: string;
+  maobBeforeLovelace: string;
+  maobProjectedLovelace: string;
+  epochBefore: string;
+  epochProjected: string;
+  estimatedFeeLovelace: string;
+  collateralRef?: string | null;
+  protocolStatus: "OPERATIONAL" | "PAUSED" | "UNKNOWN";
+  evaluation: {
+    kind: "PLUTUS_V3_REAL" | "OFFCHAIN_PREFLIGHT";
+    passed: boolean;
+    category?: string;
+    message: string;
+  };
+  warnings: string[];
+  rejectionReason?: string;
+  txHash?: string;
+  unsignedTxCbor?: string;
+  isPublicDemoProtected?: boolean;
+}
+
+export interface LifecycleRecord {
+  id: string;
+  operationLabel: string;
+  stage: TxLifecycleStage;
+  txHash?: string;
+  explorerUrl?: string | null;
+  detail: string;
+  updatedAtUtc: string;
+  history: Array<{ stage: TxLifecycleStage; atUtc: string; detail: string }>;
+}
+
+// ============================================================
+// RUN007-F12 — AI Risk Sentinel Typed Contracts (Planned RUN008)
+// Strictly advisory: AI NEVER has signing or financial authority.
+// ============================================================
+export type RiskSeverity = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+
+export type RiskRecommendation =
+  | "ALLOW_UNDER_ONCHAIN_MAOB"
+  | "REQUIRE_HUMAN_REVIEW"
+  | "RECOMMEND_HOLD_AND_VERIFY"
+  | "RECOMMEND_SETTINGS_PAUSE";
+
+export interface RiskFactor {
+  code: string;
+  title: string;
+  weight: number;
+  observedValue: string;
+  baselineThreshold: string;
+  explanation: string;
+}
+
+export interface RiskAssessmentRequest {
+  requestId: string;
+  vaultPolicyId: string;
+  authorizationEpoch: string;
+  operation: "spend" | "deposit" | "renew_budget" | "recover";
+  requestedAmountLovelace: string;
+  remainingMaobLovelace: string;
+  vaultCapitalLovelace: string;
+  recipientAddress?: string;
+  initiatorKeyHash: string;
+  requestedAtUtc: string;
+}
+
+export interface SentinelModelMetadata {
+  modelId: string;
+  modelVersion: string;
+  mode: "ADVISORY_READ_ONLY";
+  hasFinancialAuthority: false;
+  canSignTransactions: false;
+  canModifyMaob: false;
+  canBypassValidators: false;
+}
+
+export interface RiskAssessmentResult {
+  requestId: string;
+  severity: RiskSeverity;
+  score: number;
+  factors: RiskFactor[];
+  explanation: string;
+  recommendation: RiskRecommendation;
+  assessedAtUtc: string;
+  modelMetadata: SentinelModelMetadata;
+}
