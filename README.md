@@ -1,35 +1,86 @@
 # AI Financial Firewall
 
-**Compromise-Resilient Treasury Protocol** — Cardano DevX Hackathon 2026
+**Enterprise Treasury Protection — Compromise-Resilient Treasury Protocol** (Cardano DevX Hackathon 2026)
 
 > *AI detects risk. Cardano enforces financial boundaries. Quality Engineering verifies both.*
 
 ## Project Identification
 
-- **Project / Team Name:** AI Financial Firewall
+- **Project / Team Name:** AI Financial Firewall (`C11 V4`)
 - **Participant (Individual):** Pablo Ariel Menardi (`@pabmena`)
 - **Competition:** Cardano DevX Hackathon 2026
 - **Repository:** `https://github.com/pabmena/ai-financial-firewall`
 
-## General Objective (Planned Scope)
+## Product Positioning & Objective
 
-AI Financial Firewall is planned as an on-chain treasury protection protocol on Cardano designed to enforce cumulative authorized outflow boundaries, separate operational and renewal authorities, preserve financial conservation invariants, and pair deterministic on-chain enforcement with non-custodial risk monitoring.
+**AI Financial Firewall** is an on-chain treasury protection protocol on Cardano designed to limit economic exposure when operational keys, automated pipelines, or AI agents with spending capabilities are compromised.
 
-## Current Status (Hackathon Testnet MVP — Preprod Certified in RUN006)
+Core on-chain guarantees enforced by Cardano Plutus V3 validators:
+1. **Authenticated Treasury State:** One-shot State NFT (`policyId === scriptHash`) with strict inline datum continuation.
+2. **Cumulative MAOB (Maximum Authorized Outflow Budget):** Cumulative ordinary net debit cap per Authorization Epoch.
+3. **Non-Regenerating Deposits (`INV04`):** Adding capital never auto-restores or expands MAOB.
+4. **Four Cryptographically Independent Authorities:** `Operator`, `Renewal Authority`, `Recovery Authority`, and `Settings Authority`.
+5. **ContractsLibrary Circuit Breaker:** Authenticated `Settings` pause/unpause halting ordinary `Spend` on-chain without touching MAOB or blocking recovery.
+6. **Independent Fixed-Destination Terminal Recovery (`INV09` / `OBS04`):** Operates even when `MAOB = 0` **and** `Settings.paused = true`, burning the State NFT (`-1`) and delivering vault capital exclusively to the immutable recovery destination.
 
-> **Scope Notice:** This project is a **Cardano Preprod testnet hackathon MVP**. Hackathon QA and Preprod verification validate protocol invariants against defined test suites; they do **not** constitute an independent third-party Mainnet security audit, nor commercial production deployment.
+## Current Status (Hackathon Testnet MVP — Preprod + Frontend Certified)
 
-- **Completed and verified:**
-  - Official scaffold generated via `cardano-init v0.6.1` (`--on-chain aiken --off-chain meshjs --devnet yaci --contracts-library`); first commit (`5113cf7cf8dbda8f0d95b4430e858b47020b8806`) preserved untouched.
-  - Architecture, MAOB financial invariants (`INV01`–`INV10`), granular threat model, and ADRs documented under [`spec/`](spec/).
-  - Plutus V3 single-script multivalidator (`on-chain/validators/financial_firewall.ak`, unparameterized hash `7c6b614ed81db652e7e299d276aa974fcec4eeab88f0e5949a22dade`) enforcing authenticated state NFT, MAOB cumulative ordinary net debit limits per epoch, independent roles (`Operator`, `Renewal Authority`, `Recovery Authority`), non-regenerating `Deposit`, independent `RenewBudget`, terminal `Recover`/`BurnVault`, and effective `ContractsLibrary` integration (`contracts_library/authorization.is_authorized` + `Settings` pause gate on ordinary `Spend`).
-  - Browser-safe MeshJS v2 provider layer (authenticated Koios Preprod primary, Blockfrost Preprod configurable fallback, Yaci DevKit local regression), strict Preprod/Devnet network gate (rejects Mainnet & Preview), transaction lifecycle manager, strict rejection classifier, read-only `FirewallVaultService`, and public deployment manifest verifier under `off-chain/src/firewall/`.
-  - **Live Cardano Preprod Deployment (`network_magic = 1`, Conway epoch `330`):** ContractsLibrary `Settings`, full `Certification Vault` E2E lifecycle (`1,000 tADA / 100 tADA MAOB` -> `CLOSED` with NFT burned and `0 lovelace` discrepancy), and live `Demo Vault` (`1,000 tADA / 100 tADA MAOB`, `ACTIVE`).
-  - Public reproducible manifests published under [`deployments/preprod/`](deployments/preprod/).
-- **Planned for subsequent phases (not yet implemented):**
-  - Preprod frontend application runnable with a single command (`RUN007`).
-  - Non-custodial AI Risk Sentinel (`P1`, zero on-chain financial authority).
-  - Business pitch PDF.
+> **Scope Notice:** This repository is a **Cardano Preprod & local Yaci DevKit hackathon MVP**. QA certification validates protocol invariants and UX controls against defined test suites; it does **not** constitute an independent third-party Mainnet security audit, nor commercial production custody. Mainnet is strictly blocked across all layers.
+
+- **Implemented & Verified:**
+  - Official scaffold generated via `cardano-init v0.6.1` (`--on-chain aiken --off-chain meshjs --devnet yaci --contracts-library`); mandatory first commit (`5113cf7cf8dbda8f0d95b4430e858b47020b8806`) preserved untouched.
+  - Formal specification, invariants (`INV01`–`INV10`), single-authority threat model, and ADRs under [`spec/`](spec/).
+  - Aiken Plutus V3 multivalidator (`on-chain/validators/financial_firewall.ak`, unparameterized hash `7c6b614ed81db652e7e299d276aa974fcec4eeab88f0e5949a22dade`) + effective `ContractsLibrary` integration (`contracts_library/authorization` + `Settings`).
+  - Browser-safe MeshJS v2 off-chain library (`off-chain/src/firewall/`): authenticated Koios Preprod (primary), Blockfrost Preprod (optional fallback), Yaci DevKit (local Devnet), strict network gate, pure-ADA collateral guard (`QA006-01`), BigInt-safe serialization (`QA006-02`), strict rejection classifier, transaction lifecycle manager, read-only `FirewallVaultService`, and public deployment manifest verifier.
+  - **Live Cardano Preprod Deployments (`network_magic = 1`):** ContractsLibrary `Settings` (`ACTIVE`, `paused=false`), `Certification Vault` (`CLOSED`, 2 epochs + terminal recovery, `0 lovelace` discrepancy), and live `Demo Vault` (`ACTIVE`, `1,000 tADA / 100 tADA MAOB`).
+  - **Enterprise Treasury Protection Console (`frontend/`):** React + strict TypeScript + Vite SPA paired with a hardened allowlisted local BFF keeping provider tokens strictly server-side; live Preprod Overview, Financial Exposure Simulator, Lace-prioritized CIP-30 adapter with Mainnet & Preview/Preprod guards, Authority & Policy Center, Treasury Operations (`Spend`, `Deposit`, `RenewBudget`, `Recovery Center`, `Create Vault`), Blockaid/BitGo-inspired Transaction Review & Lifecycle Monitor, On-Chain Audit Center, Business Overview, and frozen `RUN008` AI Risk Sentinel contracts.
+- **Planned (Not Yet Implemented):**
+  - **RUN008:** Non-custodial AI Risk Sentinel scoring & anomaly explanations (strictly advisory, zero financial authority).
+  - **RUN009+:** Property-based fuzzing (`OBS06`), full primary negative evidence consolidation (`QA006-03`), and final competition pitch & financial model.
+
+---
+
+## Juror Quick Start — Running the Frontend Console (`just frontend`)
+
+Jurors can inspect the live Cardano Preprod Demo Vault, run the Financial Exposure Simulator, verify public manifests, and review the full Certification Vault audit ledger **in Read-only mode without any private wallet or private keys**.
+
+### 1. Prerequisites
+- Node.js `>= 22` (`v22.23.5` certified) and `npm`
+- `just` (`1.59.0` certified)
+- `aiken` (`v1.1.24` certified) for on-chain builds/tests
+- Free-tier [Koios](https://koios.rest/) Preprod API token (or free [Blockfrost](https://blockfrost.io/) Preprod project ID) for live Preprod reads
+
+### 2. Configure External Provider Credentials (Server-Side Only)
+Copy the template and add your free-tier Preprod token (**never commit `.env` files**):
+
+```bash
+cp frontend/.env.example frontend/.env
+```
+
+Edit `frontend/.env`:
+```bash
+CARDANO_NETWORK=preprod       # preprod | devnet (mainnet and preview are rejected)
+CARDANO_PROVIDER=koios        # koios | blockfrost | yaci
+KOIOS_API_TOKEN=<your_free_koios_preprod_token>
+# Optional alternative:
+# CARDANO_PROVIDER=blockfrost
+# BLOCKFROST_PROJECT_ID=preprod<your_project_id>
+```
+
+> **Credential Boundary:** `KOIOS_API_TOKEN` and `BLOCKFROST_PROJECT_ID` are read exclusively by the local Node BFF (`frontend/server/index.ts`) and are never bundled into `frontend/dist` or exposed to the browser.
+
+### 3. Launch the Console with One Command
+
+```bash
+just frontend
+```
+
+Open **`http://127.0.0.1:5173`** in your browser:
+- **Overview:** Inspects the live Preprod Demo Vault (`1,000 tADA` / `100 tADA` MAOB / Epoch 1 / `Settings paused=false`) and lets you test the **Financial Exposure Simulator**.
+- **Policies & Audit:** Inspect the 4 independent authorities, ContractsLibrary `Settings`, public manifests, and the 9-step Certification Vault reconciliation (`1,000 + 50 - 100 - 80 - 870 = 0 tADA`).
+- **Connect Wallet (Optional CIP-30):** Connect **Lace** (Preprod Testnet) to verify authority resolution or create your own independent Preprod vault instance via **Create Vault** using your own Preprod tADA and pure-ADA collateral.
+
+---
 
 ## Verified Cardano Preprod Deployments (`network_magic = 1`)
 
@@ -47,16 +98,53 @@ Public machine-verifiable manifests live in [`deployments/preprod/`](deployments
 - **Epoch 2 (`80 tADA` MAOB):** Independent RenewBudget ([`1e2a3140...`](https://preprod.cardanoscan.io/transaction/1e2a314018742844867f45ffdaf0748128e931615ec6243fa43811fdfe83c69a)), Spend `20 tADA` ([`9255a3bd...`](https://preprod.cardanoscan.io/transaction/9255a3bde17d34066647a7ee0ecb55145d52f8aa9e43edceac8b88ec03828cfc)), isolated Settings pause applied ([`d19dcea0...`](https://preprod.cardanoscan.io/transaction/d19dcea07d7916c51613df0afdf61f25242797113f331163ec8dd3ad0418ae3b)) & unpaused ([`f0173e3c...`](https://preprod.cardanoscan.io/transaction/f0173e3c900f9d903cff95b61e141adeaf191e1173cd6d01e9eaa9fd362492da)), Spend `60 tADA` exhausting MAOB ([`24f15cb8...`](https://preprod.cardanoscan.io/transaction/24f15cb8c37b9c1d2e93aaadfa6fc0c88dfccaa8213d66ebebd7f408a02bc2b0)).
 - **Terminal Recovery (`870 tADA` with `MAOB=0` and `Settings paused=true`) + State NFT Burn:** [`2417f771...42499717`](https://preprod.cardanoscan.io/transaction/2417f7716291d53b1a877aff49bb11a3f772277defa1a4162fe9f67d42499717), followed by Settings reactivation ([`b358efce...`](https://preprod.cardanoscan.io/transaction/b358efce46f95a397d504ce2331c9787a198f3f509f741f43e759dd0c7ffc7f0)) for the active Demo Vault.
 
-## External Provider Configuration
+---
 
-Public read queries require no private wallet. Configure external credentials locally (never commit secrets; see [`off-chain/.env.example`](off-chain/.env.example)):
+## Commands Reference
 
 ```bash
-CARDANO_NETWORK=preprod
-CARDANO_PROVIDER=koios        # or blockfrost
-KOIOS_API_TOKEN=              # Koios Preprod Free Tier bearer token
-BLOCKFROST_PROJECT_ID=        # Optional Blockfrost Preprod project ID
+just build           # Build Aiken Plutus V3 blueprint + MeshJS off-chain library
+just test            # Full regression: Aiken (53) + MeshJS unit + Yaci DevKit E2E
+just frontend        # Start local BFF (4310) + Enterprise Treasury Console (5173)
+just frontend-build  # Strict TypeScript check + Vite production build
+just frontend-test   # Frontend Vitest unit suite (simulator, CIP-30, lifecycle, BigInt)
+just frontend-e2e    # Playwright real browser E2E, visual screenshots & WCAG 2.2 AA axe-core
+just clean           # Remove regenerable build artifacts
 ```
+
+## Repository Structure
+
+```
+ai-financial-firewall/
+├── Justfile                    # Top-level task orchestration
+├── on-chain/                   # Aiken Plutus V3 validators (financial_firewall + ContractsLibrary)
+├── off-chain/                  # MeshJS v2 library (builders, Koios/Blockfrost/Yaci, collateral & BigInt guards)
+├── frontend/                   # Enterprise Treasury Protection Console (React + Vite + hardened local BFF)
+├── devnet/                     # Local Yaci DevKit ephemeral chain & E2E smoke tests
+├── deployments/preprod/        # Public verified Cardano Preprod deployment manifests
+├── blueprint/                  # Regenerable CIP-57 Plutus blueprint (plutus.json)
+├── spec/                       # Architecture, financial invariants, threat model, and ADRs
+└── README.md
+```
+
+## Official Tooling & Verified Baseline
+
+| Component | Verified Version |
+|---|---|
+| `cardano-init` | `0.6.1` (`d2f47310b528a7e3818a5527cd1198009b8ad359`) |
+| `Aiken` | `v1.1.24+bacbeb3` (Plutus v3, `aiken-lang/stdlib v4.0.0`) |
+| `ContractsLibrary` (on-chain / off-chain) | `v0.1.0` / `@contracts-library/meshjs 0.2.0` |
+| `MeshJS` | `@meshsdk/core 2.0.1`, `@meshsdk/provider 1.9.2` |
+| `Yaci DevKit` | `0.12.0` (`092380c`) |
+| `React` / `Vite` / `Playwright` | `18.3.1` / `6.4.6` / `1.50.1` |
+| `Node.js` / `npm` / `Just` | `v22.23.5` / `10.9.9` / `1.59.0` |
+
+## Network Architecture & Known Limitations
+
+- **Authorized Networks:** Cardano **Preprod** (`network_magic = 1`, `network_id = 0`) and local **Yaci DevKit**. Mainnet and Preview are strictly rejected by `validateNetworkGate()` and the CIP-30 adapter (`QA006-04`: legacy scaffold references to Preview/Demeter are superseded by Koios/Blockfrost Preprod + Yaci local Devnet; Demeter is NOT required).
+- **CIP-30 Preview vs Preprod Disambiguation:** Because CIP-30 `getNetworkId()` returns `0` for both Preview and Preprod, the frontend reconciles connected wallet UTxOs against the configured Preprod provider and blocks signing on mismatch or stale UTxOs (`RUN006-OBS-LACE-001`).
+- **Collateral Requirement (`QA006-01`):** Plutus V3 transactions require a dedicated pure-ADA collateral UTxO (`>= 5 tADA`, recommended `10 tADA`) separated from operational UTxOs. The collateral safety guard isolates collateral automatically and blocks unsafe builds.
+- **Testnet MVP Notice:** `@contracts-library/meshjs` is pre-release (`0.2.0`), AI Risk Sentinel is planned for `RUN008`, and property-based fuzzing is planned for `RUN009`.
 
 ## Technical Documentation
 
@@ -66,95 +154,3 @@ BLOCKFROST_PROJECT_ID=        # Optional Blockfrost Preprod project ID
 - [`spec/threat-model.md`](spec/threat-model.md) — Threat model & single-authority compromise matrix
 - [`spec/adr/`](spec/adr/) — Architecture Decision Records (`ADR-001`, `ADR-002`)
 - [`deployments/preprod/`](deployments/preprod/) — Reproducible public Preprod deployment manifests
-
-## Official Tooling & Verified Baseline
-
-| Component | Verified Version |
-|---|---|
-| `cardano-init` | `0.6.1` (`d2f47310b528a7e3818a5527cd1198009b8ad359`) |
-| `Aiken` | `v1.1.24+bacbeb3` (Plutus v3, `aiken-lang/stdlib v4.0.0`) |
-| `ContractsLibrary` (on-chain) | `input-output-hk/contracts-library-aiken v0.1.0` |
-| `ContractsLibrary` (off-chain) | `@contracts-library/meshjs 0.2.0` |
-| `MeshJS` | `@meshsdk/core 2.0.1`, `@meshsdk/provider 1.9.2` |
-| `Yaci DevKit` | `0.12.0` (`092380c`) |
-| `Node.js` / `npm` | `v22.23.5` / `10.9.9` |
-| `Just` | `1.59.0` |
-
----
-
-## Scaffold Architecture (`cardano-init`)
-
-```
-ai-financial-firewall/
-├── Justfile                    # Task orchestration
-├── AGENTS.md                   # Guidance for AI coding agents (CLAUDE.md imports it)
-├── on-chain/                   # Aiken
-├── off-chain/                  # MeshJS (TypeScript)
-├── devnet/                     # Yaci DevKit (TypeScript)
-├── blueprint/                  # CIP-57 Plutus blueprint (drop or build plutus.json here)
-├── spec/                       # Protocol specification (plain Markdown)
-└── README.md
-```
-
-## Quick Start
-
-```bash
-just build    # Build all components (on-chain first, so the blueprint exists)
-just test     # Build the blueprint, then run every component's tests in order
-just clean    # Remove build artifacts
-```
-
-## Development
-
-`build`, `test`, and `clean` run from the top level. Some components also expose a long-running `dev` — a watch mode, a local devnet, or a REPL. Not every component has one (it's optional), so check with `just -f <dir>/Justfile --list` and run it directly, e.g. `just -f <dir>/Justfile dev`.
-
-When a component provisions a local devnet, its `dev` writes the connection details into `.env` and the off-chain component connects to it automatically; with no local devnet it falls back to Demeter's Blockfrost-compatible API (needs `DEMETER_API_KEY`). You never wire this by hand — it follows the presence of `INDEXER_URL` in `.env`.
-
-## On-chain: Aiken
-
-The `on-chain/` directory contains the smart contract logic written in Aiken.
-
-```bash
-just build-on-chain
-just test-on-chain
-```
-
-## Off-chain: MeshJS
-
-The `off-chain/` directory contains the transaction building and submission logic written in TypeScript.
-
-```bash
-just build-off-chain
-just test-off-chain
-```
-
-## contracts-library (beta)
-
-The gift card is gated by a **Settings** instance from IOG's [contracts-library](https://github.com/input-output-hk/contracts-library): while its `pause_protocol` flag is `true`, no gift card can be redeemed. The Settings validator ships precompiled in `@contracts-library/meshjs`, so it isn't in `blueprint/plutus.json`. Drive it from the off-chain component, launching Settings before creating any gift card:
-
-```bash
-just -f off-chain/Justfile settings-init          # launch Settings (unpaused); saves settings.json
-just -f off-chain/Justfile create <name> <lovelace>
-just -f off-chain/Justfile pause                  # redeeming now fails
-just -f off-chain/Justfile unpause
-just -f off-chain/Justfile redeem <create-tx-hash>
-```
-
-The library is pre-release and not audited: its behavior and script hashes may change between v0.x versions.
-
-## Devnet: Yaci DevKit
-
-The `devnet/` directory runs a local throwaway chain via Yaci DevKit. `just test-integration` spins it up, runs an integration smoke test, and tears it down; `just -f devnet/Justfile dev` starts a persistent devnet that off-chain components connect to automatically (via `.env`).
-
-```bash
-just test-integration
-```
-
-## Network
-
-The active network is controlled by a single variable — `CARDANO_NETWORK` in [`.env`](.env) — which every component reads at runtime. This project is generated for **preview**:
-
-```bash
-CARDANO_NETWORK=preview
-```
-To target a different network, edit that one line to `preview`, `preprod`, or `mainnet` and re-run your component's `just` task. Public networks also require a [Demeter](https://demeter.run) API key for that network (`DEMETER_API_KEY`) — set it alongside `CARDANO_NETWORK` in `.env`.
