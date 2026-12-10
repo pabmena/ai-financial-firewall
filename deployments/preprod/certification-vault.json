@@ -1,0 +1,45 @@
+{
+  "schemaVersion": "1.0.0",
+  "instanceRole": "certification_vault",
+  "network": "preprod",
+  "networkMagic": 1,
+  "deployedAtUtc": "2026-12-10T20:37:52.759Z",
+  "sourceCommit": "18c785513b98e12b7f177f0259c4197552dec99e",
+  "blueprintSha256": "ad263eeba6555bcc3d782627539f30a81d6d40a6e69c32c4fa6a2cb07427ebe3",
+  "unparameterizedScriptHash": "7c6b614ed81db652e7e299d276aa974fcec4eeab88f0e5949a22dade",
+  "policyId": "b872366022694ae890d4b717783cccc1e4b0afc733d38292ddc1e704",
+  "scriptHash": "b872366022694ae890d4b717783cccc1e4b0afc733d38292ddc1e704",
+  "vaultAddress": "addr_test1wzu8ydnqyf5546ys6jm3w7puenq7fv90cuea8q5jmhq7wpqf9s5gh",
+  "stateTokenNameHex": "4146465f5641554c54",
+  "stateAssetUnit": "b872366022694ae890d4b717783cccc1e4b0afc733d38292ddc1e7044146465f5641554c54",
+  "seedUtxo": {
+    "txHash": "83dee3941752d49de75e667192c1d8cbc23cadbe19cff7a9994e693cab6cf05f",
+    "outputIndex": 1
+  },
+  "roles": {
+    "operatorKeyHash": "125ef93c996a2201f6855b74ad2ca839412de3ad309e9c4adf858b90",
+    "renewalAuthorityKeyHash": "c573e4aa3dd842637e9517b3c4edd8c3069ce0570b349dfad70016b1",
+    "recoveryAuthorityKeyHash": "3c82c72b038f0f3b3f9e356199f4c3e61232de98a3b99f77be1da19d",
+    "recoveryDestinationAddress": "addr_test1qzem43r7z445hjdxcvc06yrclusulqywf7ltqqy3qlhvuzfwnf9hh60ajm9dxsxdym5mwx434zjwjvv6ypq3q7cmt5ysstuknl"
+  },
+  "settings": {
+    "policyId": "c9aae63de00e7cb5fb66ac84dff71c4be021461f1f0e5e2b0163200c",
+    "tokenNameHex": "73657474696e6773",
+    "scriptAddress": "addr_test1wry64e3auq88ed0mv6kgfhlhr397qg2xru0suh3tq93jqrqxcxe2e"
+  },
+  "initialCapitalLovelace": "1000000000",
+  "initialBudgetLovelace": "100000000",
+  "initializationTxHash": "57df72cad15e6e1ff78d389c873bb4aac5276bed97431059c2e9e6b8a926d263",
+  "status": "CLOSED",
+  "representativeTxs": {
+    "initialize": "57df72cad15e6e1ff78d389c873bb4aac5276bed97431059c2e9e6b8a926d263",
+    "spend1_40": "475bc3b334ed620e0cefbffe6f9bb6d2a2f0f54c347f579db3bc70bff0c84efa",
+    "spend2_35": "da2118bfdb854548d990b9ca1107cf1a7c83aafdb16c1b4ea830d0d57f4e2350",
+    "spend4_25": "1ab21c00da8a9ecda94c0811a291882931e5d4ad91b3ca6687f35bfc0cbd5d98",
+    "deposit_50": "29b655d99fa4e9adc8e75c95b967046810bc28142fea37c3d45b0e510dba4ba7",
+    "renew_epoch2_80": "1e2a314018742844867f45ffdaf0748128e931615ec6243fa43811fdfe83c69a",
+    "spend5_20": "9255a3bde17d34066647a7ee0ecb55145d52f8aa9e43edceac8b88ec03828cfc",
+    "spend6_60": "24f15cb8c37b9c1d2e93aaadfa6fc0c88dfccaa8213d66ebebd7f408a02bc2b0",
+    "recover_terminal_870": "2417f7716291d53b1a877aff49bb11a3f772277defa1a4162fe9f67d42499717"
+  }
+}

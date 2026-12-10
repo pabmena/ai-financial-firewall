@@ -1,0 +1,28 @@
+{
+  "schemaVersion": "1.0.0",
+  "network": "preprod",
+  "networkMagic": 1,
+  "deployedAtUtc": "2026-12-10T20:37:52.759Z",
+  "policyId": "c9aae63de00e7cb5fb66ac84dff71c4be021461f1f0e5e2b0163200c",
+  "tokenNameHex": "73657474696e6773",
+  "scriptAddress": "addr_test1wry64e3auq88ed0mv6kgfhlhr397qg2xru0suh3tq93jqrqxcxe2e",
+  "seedUtxo": {
+    "txHash": "2bdea15c91f3aac62ade56500d72106a8c333e691cbbc28b23dae197fa28a4cd",
+    "outputIndex": 0
+  },
+  "authKeyHash": "5cfe9493c1cc49011db3eefafe8e6d57e407475dec080a852d7fdc40",
+  "applyDelayMs": 0,
+  "launchTxHash": "bc640e5ef43faefe8fb2fe4d46596a509e021498bbe20de43614fb6be39a57ee",
+  "status": "ACTIVE",
+  "representativeTxs": {
+    "launch": "bc640e5ef43faefe8fb2fe4d46596a509e021498bbe20de43614fb6be39a57ee",
+    "pause1Propose": "7b634f4972374205ee2a4c97392eb83c2665885afa37d4086414513585151142",
+    "pause1Apply": "d19dcea07d7916c51613df0afdf61f25242797113f331163ec8dd3ad0418ae3b",
+    "unpause1Propose": "241e1fb0843ab2219274cd481efdca6d54d60f239d4df5e6843d003d7fdf0b0c",
+    "unpause1Apply": "f0173e3c900f9d903cff95b61e141adeaf191e1173cd6d01e9eaa9fd362492da",
+    "pause2Propose": "24c4842eb4f0d7d6a2851e9bbb496bcc9c11081da67a43489cca25f146d4de33",
+    "pause2Apply": "71749dda68f1e7677375cb0199dd12fa0550b45afb9e684450710d2664caba4b",
+    "unpauseFinalPropose": "03aa94f7932575e914fc2e44bd1987cb856ff24f08899ca3013de2cc7a664495",
+    "unpauseFinalApply": "b358efce46f95a397d504ce2331c9787a198f3f509f741f43e759dd0c7ffc7f0"
+  }
+}

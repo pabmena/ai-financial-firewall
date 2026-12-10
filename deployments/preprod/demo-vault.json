@@ -1,0 +1,37 @@
+{
+  "schemaVersion": "1.0.0",
+  "instanceRole": "demo_vault",
+  "network": "preprod",
+  "networkMagic": 1,
+  "deployedAtUtc": "2026-12-10T20:37:52.759Z",
+  "sourceCommit": "18c785513b98e12b7f177f0259c4197552dec99e",
+  "blueprintSha256": "ad263eeba6555bcc3d782627539f30a81d6d40a6e69c32c4fa6a2cb07427ebe3",
+  "unparameterizedScriptHash": "7c6b614ed81db652e7e299d276aa974fcec4eeab88f0e5949a22dade",
+  "policyId": "a209eb7629301efdc7dea49dd9d02e6c7e7824dec23c13b14d986bd9",
+  "scriptHash": "a209eb7629301efdc7dea49dd9d02e6c7e7824dec23c13b14d986bd9",
+  "vaultAddress": "addr_test1wz3qn6mk9ycpalw8m6jfmkws9ek8u7pymmprcya3fkvxhkg2f75le",
+  "stateTokenNameHex": "4146465f5641554c54",
+  "stateAssetUnit": "a209eb7629301efdc7dea49dd9d02e6c7e7824dec23c13b14d986bd94146465f5641554c54",
+  "seedUtxo": {
+    "txHash": "1e2a314018742844867f45ffdaf0748128e931615ec6243fa43811fdfe83c69a",
+    "outputIndex": 1
+  },
+  "roles": {
+    "operatorKeyHash": "125ef93c996a2201f6855b74ad2ca839412de3ad309e9c4adf858b90",
+    "renewalAuthorityKeyHash": "c573e4aa3dd842637e9517b3c4edd8c3069ce0570b349dfad70016b1",
+    "recoveryAuthorityKeyHash": "3c82c72b038f0f3b3f9e356199f4c3e61232de98a3b99f77be1da19d",
+    "recoveryDestinationAddress": "addr_test1qzem43r7z445hjdxcvc06yrclusulqywf7ltqqy3qlhvuzfwnf9hh60ajm9dxsxdym5mwx434zjwjvv6ypq3q7cmt5ysstuknl"
+  },
+  "settings": {
+    "policyId": "c9aae63de00e7cb5fb66ac84dff71c4be021461f1f0e5e2b0163200c",
+    "tokenNameHex": "73657474696e6773",
+    "scriptAddress": "addr_test1wry64e3auq88ed0mv6kgfhlhr397qg2xru0suh3tq93jqrqxcxe2e"
+  },
+  "initialCapitalLovelace": "1000000000",
+  "initialBudgetLovelace": "100000000",
+  "initializationTxHash": "84cbc2f8bfc0ebccb7261c2623c20fef369f610539df36595048a112b18c3f3c",
+  "status": "ACTIVE",
+  "representativeTxs": {
+    "initialize": "84cbc2f8bfc0ebccb7261c2623c20fef369f610539df36595048a112b18c3f3c"
+  }
+}
