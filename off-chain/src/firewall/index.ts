@@ -5,3 +5,5 @@ export * from "./lifecycle.js";
 export * from "./contract.js";
 export * from "./manifest.js";
 export * from "./vault-service.js";
+export * from "./serialization.js";
+export * from "./collateral.js";
