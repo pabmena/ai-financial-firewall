@@ -4,6 +4,7 @@ import {
   deserializeAddress,
   deserializeDatum,
   type IFetcher,
+  KoiosProvider,
   mConStr0,
   mConStr1,
   networkConfig,
@@ -54,6 +55,14 @@ export const PROPOSE_TTL_MS = 180_000;
  * local clock can while the next block is pending.
  */
 export async function chainTime(fetcher: IFetcher): Promise<number> {
+  if (fetcher instanceof KoiosProvider) {
+    const tip = (await fetcher.get("tip")) as Array<{ block_time?: number | string }>;
+    const blockTime = Number(tip?.[0]?.block_time);
+    if (!Number.isFinite(blockTime) || blockTime <= 0) {
+      throw new Error("Koios tip response missing valid block_time");
+    }
+    return blockTime * 1000;
+  }
   const block = await fetcher.get("blocks/latest");
   return Number(block.time) * 1000;
 }
