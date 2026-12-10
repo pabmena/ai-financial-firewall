@@ -84,6 +84,9 @@ describe("RUN006 Network Gate, Providers, Error Classifier & Manifest Verificati
       classifyError(new Error("All inputs are spent (BadInputsUTxO)")).category,
     ).toBe("LEDGER_PHASE1");
     expect(
+      classifyError(new Error("the ledger refused the transaction, and no delivery went through")).category,
+    ).toBe("LEDGER_PHASE1");
+    expect(
       classifyError(new Error("Network gate violation: Mainnet is strictly prohibited")).category,
     ).toBe("OFFCHAIN_VALIDATION");
     expect(

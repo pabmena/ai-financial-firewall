@@ -267,6 +267,7 @@ async function main() {
       network: "preprod",
       deployment: settingsLaunch.deployment,
     }).ref.address,
+    expectedPayerAddress: roles.settings_authority.address,
     maxPolls: 60,
     initialDelayMs: 5_000,
   });
@@ -293,19 +294,21 @@ async function main() {
       provider,
       expectedIndexedAddress: settings.ref.address,
       expectedIndexedAssetUnit: settings.ref.policyId + settings.ref.tokenName,
+      expectedPayerAddress: roles.settings_authority.address,
       maxPolls: 60,
       initialDelayMs: 5_000,
     });
     if (propReport.state !== "INDEXED" && propReport.state !== "CONFIRMED") {
       throw new Error(`Settings propose(${targetPaused}) failed: ${propReport.state}`);
     }
-    await waitForChainTime(provider, prop.applyAfter + 5_000);
+    await waitForChainTime(provider, prop.applyAfter + 15_000);
     const applyBuilt = await settings.apply();
     const applyReport = await executeTxLifecycle({
       built: applyBuilt,
       provider,
       expectedIndexedAddress: settings.ref.address,
       expectedIndexedAssetUnit: settings.ref.policyId + settings.ref.tokenName,
+      expectedPayerAddress: roles.settings_authority.address,
       maxPolls: 60,
       initialDelayMs: 5_000,
     });
@@ -355,6 +358,7 @@ async function main() {
     provider,
     expectedIndexedAddress: certScripts.vaultAddress,
     expectedIndexedAssetUnit: certScripts.stateAssetUnit,
+    expectedPayerAddress: roles.renewal_authority.address,
     maxPolls: 60,
     initialDelayMs: 5_000,
   });
@@ -395,6 +399,7 @@ async function main() {
       provider,
       expectedIndexedAddress: certScripts.vaultAddress,
       expectedIndexedAssetUnit: certScripts.stateAssetUnit,
+      expectedPayerAddress: roles.operator.address,
       maxPolls: 60,
       initialDelayMs: 5_000,
     });
@@ -527,6 +532,7 @@ async function main() {
     provider,
     expectedIndexedAddress: certScripts.vaultAddress,
     expectedIndexedAssetUnit: certScripts.stateAssetUnit,
+    expectedPayerAddress: roles.operator.address,
     maxPolls: 60,
     initialDelayMs: 5_000,
   });
@@ -564,6 +570,7 @@ async function main() {
     provider,
     expectedIndexedAddress: certScripts.vaultAddress,
     expectedIndexedAssetUnit: certScripts.stateAssetUnit,
+    expectedPayerAddress: roles.renewal_authority.address,
     maxPolls: 60,
     initialDelayMs: 5_000,
   });
@@ -685,6 +692,7 @@ async function main() {
     built: recBuilt.built,
     provider,
     expectedIndexedAddress: roles.recovery_destination.address,
+    expectedPayerAddress: roles.recovery_authority.address,
     maxPolls: 60,
     initialDelayMs: 5_000,
   });
@@ -744,6 +752,7 @@ async function main() {
     provider,
     expectedIndexedAddress: demoScripts.vaultAddress,
     expectedIndexedAssetUnit: demoScripts.stateAssetUnit,
+    expectedPayerAddress: roles.renewal_authority.address,
     maxPolls: 60,
     initialDelayMs: 5_000,
   });
@@ -932,7 +941,11 @@ async function main() {
 
   writeFileSync(
     resolve(logsDir, "preprod_run006_evidence.json"),
-    JSON.stringify(evidencePayload, null, 2) + "\n",
+    JSON.stringify(
+      evidencePayload,
+      (_k, v) => (typeof v === "bigint" ? v.toString() : v),
+      2,
+    ) + "\n",
   );
   console.log("=== RUN006 PREPROD EXECUTION COMPLETE ===");
   console.log("Reconciliation:", JSON.stringify(evidencePayload.reconciliationCheck, null, 2));

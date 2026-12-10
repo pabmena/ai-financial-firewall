@@ -89,10 +89,24 @@ async function poll<T>(
     const address = await wallet.getChangeAddress();
 
     // Fund from the faucet: a small UTxO usable as collateral + large ones to
-    // spend. NOTE: Yaci's topup amount is in ADA, not lovelace.
-    await provider.addressTopup(address, "10"); // collateral
-    await provider.addressTopup(address, "10000");
-    await provider.addressTopup(address, "10000");
+    // spend. NOTE: Yaci's topup amount is in ADA, not lovelace. Retry transient
+    // HTTP 500 responses when Yaci's single faucet UTxO is still confirming.
+    const topup = async (adaAmount: string) => {
+      let lastErr: unknown;
+      for (let i = 0; i < 8; i++) {
+        try {
+          await provider.addressTopup(address, adaAmount);
+          return;
+        } catch (err) {
+          lastErr = err;
+          await wait(2500);
+        }
+      }
+      throw lastErr;
+    };
+    await topup("10"); // collateral
+    await topup("10000");
+    await topup("10000");
     await poll(
       () => provider.fetchAddressUTxOs(address),
       (utxos) => utxos.length >= 3,

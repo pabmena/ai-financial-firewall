@@ -55,6 +55,8 @@ export async function executeTxLifecycle(params: {
   /** Optional address + asset unit to confirm indexer UTxO propagation. */
   expectedIndexedAddress?: string;
   expectedIndexedAssetUnit?: string;
+  /** Optional payer address to ensure change UTxO is also indexed before next tx. */
+  expectedPayerAddress?: string;
   maxPolls?: number;
   initialDelayMs?: number;
   maxDelayMs?: number;
@@ -135,7 +137,14 @@ export async function executeTxLifecycle(params: {
             params.expectedIndexedAssetUnit,
           );
           const indexed = utxos.some((u) => u.input.txHash === txHash);
-          if (indexed) {
+          let payerReady = true;
+          if (indexed && params.expectedPayerAddress) {
+            const payerUtxos = await params.provider.fetchAddressUTxOs(
+              params.expectedPayerAddress,
+            );
+            payerReady = payerUtxos.some((u) => u.input.txHash === txHash);
+          }
+          if (indexed && payerReady) {
             pushState(history, "INDEXED", params.expectedIndexedAddress);
             return {
               state: "INDEXED",

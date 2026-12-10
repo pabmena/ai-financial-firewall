@@ -58,6 +58,7 @@ export function classifyError(err: unknown): ClassifiedError {
 
   // 2. Cardano Ledger Phase-1 validation failures
   if (
+    msg.includes("the ledger refused the transaction") ||
     msg.includes("badinputsutxo") ||
     msg.includes("all inputs are spent") ||
     msg.includes("valuenotconservedutxo") ||

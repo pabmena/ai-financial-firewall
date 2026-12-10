@@ -178,6 +178,10 @@ async function waitForVaultTx(
           ]).size,
         ).toBe(5);
 
+        // Stagger initial faucet calls by 12s so sibling scaffold suite finishes
+        // its unretried top-ups cleanly against Yaci DevKit's single faucet UTxO.
+        await wait(12_000);
+
         // Fund operational wallets from Yaci faucet (external fee + capital UTxOs)
         // Uses retry backoff to tolerate parallel faucet calls from sibling suites.
         await topupWithRetry(provider, renewal.address, "10"); // collateral
