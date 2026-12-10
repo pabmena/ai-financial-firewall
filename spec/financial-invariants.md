@@ -57,7 +57,10 @@ No transition authorized solely by `operator` can:
 
 ## INV09 — Exceptional Independent Recovery
 - `Recover` is an exceptional, terminal transition authorized exclusively by `recovery_authority`.
-- It is outside the ordinary MAOB budget (works even when `remaining_budget == 0`), burns the state NFT (`-1`), and enforces `non_dest_out <= external_in` with `recovered_out > 0` so zero vault lovelace can be diverted from `recovery_destination`.
+- It is outside the ordinary MAOB budget (works even when `remaining_budget == 0` and when `Settings` is paused or absent) and burns the state NFT (`-1`).
+- **Minimum on-chain guarantee:** enforcing `recovered_out > 0` and `non_dest_out <= external_in` with ledger conservation `vault_in + external_in = recovered_out + non_dest_out + fee` guarantees zero lovelace of `vault_in` can be diverted to any address other than `recovery_destination`, establishing the on-chain lower bound `recovered_out >= vault_in - fee`.
+- **Expected builder behavior vs observed outcome:** the legitimate off-chain builder targets 100% recovery (`recovered_out == vault_in`) with fees funded externally (`external_in >= fee`); each executed transaction is independently reconciled on-chain.
+- Its scope and role boundaries are communicated explicitly in `spec/threat-model.md` and `spec/adr/ADR-002-recovery-conservation-and-threat-refinement.md`.
 
 ## INV10 — External Component Independence
 All invariants INV01–INV09 are enforced deterministically on-chain by Plutus V3 script execution, independent of frontend, backend, AI Risk Sentinel, Koios, or unverified off-chain claims.

@@ -13,11 +13,13 @@ import { describe, expect, it } from "vitest";
 import { hasBundledBlueprint } from "./contract.js";
 import {
   DEFAULT_STATE_TOKEN_NAME_HEX,
+  expectClassifiedRejection,
   FinancialFirewallContract,
   utxoLovelace,
   type FirewallConfig,
   type VaultDatum,
 } from "./firewall/index.js";
+import { AdversarialFirewallBuilder } from "./firewall/testing.js";
 import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
 import { launchSettings, ProtocolSettings } from "./settings.js";
 
@@ -149,14 +151,7 @@ async function waitForVaultTx(
   ) as Promise<{ utxo: UTxO; datum: VaultDatum; lovelace: bigint }>;
 }
 
-async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
-  try {
-    await fn();
-  } catch (err) {
-    return err instanceof Error ? err.message : String(err);
-  }
-  throw new Error("Expected transaction evaluation or submission to fail, but it succeeded");
-}
+// Uses strict expectClassifiedRejection from ./firewall/errors.ts (closes RUN005 OBS01).
 
 (canRun ? describe : describe.skip)(
   "AI Financial Firewall (C11 V4) on local Yaci Devnet",
@@ -251,6 +246,7 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
         };
 
         const firewall = new FinancialFirewallContract({ provider, network });
+        const adversarial = new AdversarialFirewallBuilder({ provider, network });
         const scripts = firewall.getScripts(config);
         expect(scripts.policyId).toBe(scripts.scriptHash);
 
@@ -258,21 +254,23 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
 
         // CP002 (Negative): Operator alone cannot initialize
         const opUtxos = await provider.fetchAddressUTxOs(operator.address);
-        const cp002Err = await expectRejection(() =>
-          firewall.buildInitialize({
-            config: {
-              ...config,
-              seedUtxo: {
-                txHash: opUtxos[0].input.txHash,
-                outputIndex: opUtxos[0].input.outputIndex,
+        const cp002 = await expectClassifiedRejection(
+          () =>
+            adversarial.buildAdversarialInitialize({
+              config: {
+                ...config,
+                seedUtxo: {
+                  txHash: opUtxos[0].input.txHash,
+                  outputIndex: opUtxos[0].input.outputIndex,
+                },
               },
-            },
-            payerWallet: operator.wallet,
-            seedUtxo: opUtxos[0],
-            capitalLovelace: 100n * ADA,
-            initialBudgetLovelace: 10n * ADA,
-            overrideSigner: config.operator,
-          }),
+              payerWallet: operator.wallet,
+              seedUtxo: opUtxos[0],
+              capitalLovelace: 100n * ADA,
+              initialBudgetLovelace: 10n * ADA,
+              overrideSigner: config.operator,
+            }),
+          "VALIDATOR_PHASE2",
         );
         records.push({
           step: "00_Init_Unauthorized",
@@ -281,7 +279,7 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           expected: "REJECT",
           actual: "REJECT",
           rejectLayer: "VALIDATOR_PHASE2",
-          detail: cp002Err.slice(0, 220),
+          detail: cp002.sanitizedMessage.slice(0, 220),
         });
 
         // 2. Initialize: 1,000 ADA capital / 100 ADA MAOB (CP001, CP005)
@@ -354,16 +352,18 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
         });
 
         // Negative CP014 (wrong signer) & CP015 (inconsistent declared_debit)
-        const cp014Err = await expectRejection(() =>
-          firewall.buildSpend({
-            config,
-            payerWallet: renewal.wallet,
-            vaultUtxo: vault.utxo,
-            debitLovelace: 10n * ADA,
-            recipientAddress: recipient.address,
-            settingsUtxo: liveSettings.utxo,
-            overrideSigner: config.renewalAuthority,
-          }),
+        const cp014 = await expectClassifiedRejection(
+          () =>
+            adversarial.buildAdversarialSpend({
+              config,
+              payerWallet: renewal.wallet,
+              vaultUtxo: vault.utxo,
+              debitLovelace: 10n * ADA,
+              recipientAddress: recipient.address,
+              settingsUtxo: liveSettings.utxo,
+              overrideSigner: config.renewalAuthority,
+            }),
+          "VALIDATOR_PHASE2",
         );
         records.push({
           step: "02b_Spend_WrongSigner",
@@ -378,19 +378,21 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           capitalAfterLovelace: vault.lovelace.toString(),
           budgetBeforeLovelace: vault.datum.remainingBudget.toString(),
           budgetAfterLovelace: vault.datum.remainingBudget.toString(),
-          detail: cp014Err.slice(0, 220),
+          detail: cp014.sanitizedMessage.slice(0, 220),
         });
 
-        const cp015Err = await expectRejection(() =>
-          firewall.buildSpend({
-            config,
-            payerWallet: operator.wallet,
-            vaultUtxo: vault.utxo,
-            debitLovelace: 20n * ADA,
-            recipientAddress: recipient.address,
-            settingsUtxo: liveSettings.utxo,
-            overrideDeclaredDebit: 5n * ADA,
-          }),
+        const cp015 = await expectClassifiedRejection(
+          () =>
+            adversarial.buildAdversarialSpend({
+              config,
+              payerWallet: operator.wallet,
+              vaultUtxo: vault.utxo,
+              debitLovelace: 20n * ADA,
+              recipientAddress: recipient.address,
+              settingsUtxo: liveSettings.utxo,
+              overrideDeclaredDebit: 5n * ADA,
+            }),
+          "VALIDATOR_PHASE2",
         );
         records.push({
           step: "02c_Spend_InconsistentDeclaredDebit",
@@ -405,7 +407,7 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           capitalAfterLovelace: vault.lovelace.toString(),
           budgetBeforeLovelace: vault.datum.remainingBudget.toString(),
           budgetAfterLovelace: vault.datum.remainingBudget.toString(),
-          detail: cp015Err.slice(0, 220),
+          detail: cp015.sanitizedMessage.slice(0, 220),
         });
 
         // 4. Spend 02: 35 ADA -> capital 925 ADA, remaining 25 ADA (CP010)
@@ -442,19 +444,21 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
         });
 
         // 5. Spend 03: 30 ADA -> MUST REJECT (exceeds 25 ADA remaining) (CP012)
-        const cp012Err = await expectRejection(() =>
-          firewall.buildSpend({
-            config,
-            payerWallet: operator.wallet,
-            vaultUtxo: vault.utxo,
-            debitLovelace: 30n * ADA,
-            recipientAddress: recipient.address,
-            settingsUtxo: liveSettings.utxo,
-            overrideNextDatum: {
-              ...vault.datum,
-              remainingBudget: 0n,
-            },
-          }),
+        const cp012 = await expectClassifiedRejection(
+          () =>
+            adversarial.buildAdversarialSpend({
+              config,
+              payerWallet: operator.wallet,
+              vaultUtxo: vault.utxo,
+              debitLovelace: 30n * ADA,
+              recipientAddress: recipient.address,
+              settingsUtxo: liveSettings.utxo,
+              overrideNextDatum: {
+                ...vault.datum,
+                remainingBudget: 0n,
+              },
+            }),
+          "VALIDATOR_PHASE2",
         );
         const afterCp012 = await firewall.findVaultUtxo(config);
         expect(afterCp012.lovelace).toBe(925n * ADA);
@@ -472,7 +476,7 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           capitalAfterLovelace: afterCp012.lovelace.toString(),
           budgetBeforeLovelace: "25000000",
           budgetAfterLovelace: afterCp012.datum.remainingBudget.toString(),
-          detail: cp012Err.slice(0, 220),
+          detail: cp012.sanitizedMessage.slice(0, 220),
         });
 
         // 6. Spend 04: 25 ADA (exact remaining -> 0) + Concurrent competing Spend on same UTxO (CP011, CP038)
@@ -504,7 +508,10 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
         expect(vault.datum.remainingBudget).toBe(0n);
 
         // Submit pre-signed competing tx referencing the already-consumed vault UTxO
-        const cp038Err = await expectRejection(() => s4Competing.built.submit());
+        const cp038 = await expectClassifiedRejection(
+          () => s4Competing.built.submit(),
+          "LEDGER_PHASE1",
+        );
         records.push({
           step: "05_Spend_04_25ADA_Exact",
           controlIds: ["CP011"],
@@ -535,23 +542,25 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           capitalAfterLovelace: vault.lovelace.toString(),
           budgetBeforeLovelace: "0",
           budgetAfterLovelace: "0",
-          detail: cp038Err.slice(0, 220),
+          detail: cp038.sanitizedMessage.slice(0, 220),
         });
 
         // Epoch 1 reconciliation check: recipient received 40 + 35 + 25 = 100 ADA, vault = 900 ADA, budget = 0
         expect(await sumAddressLovelace(provider, recipient.address)).toBe(100n * ADA);
 
         // 7. Spend 05: 1 ADA when remaining = 0 -> MUST REJECT (CP013)
-        const cp013Err = await expectRejection(() =>
-          firewall.buildSpend({
-            config,
-            payerWallet: operator.wallet,
-            vaultUtxo: vault.utxo,
-            debitLovelace: 1n * ADA,
-            recipientAddress: recipient.address,
-            settingsUtxo: liveSettings.utxo,
-            overrideNextDatum: { ...vault.datum, remainingBudget: 0n },
-          }),
+        const cp013 = await expectClassifiedRejection(
+          () =>
+            adversarial.buildAdversarialSpend({
+              config,
+              payerWallet: operator.wallet,
+              vaultUtxo: vault.utxo,
+              debitLovelace: 1n * ADA,
+              recipientAddress: recipient.address,
+              settingsUtxo: liveSettings.utxo,
+              overrideNextDatum: { ...vault.datum, remainingBudget: 0n },
+            }),
+          "VALIDATOR_PHASE2",
         );
         records.push({
           step: "06_Spend_05_1ADA_Exhausted",
@@ -566,18 +575,20 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           capitalAfterLovelace: vault.lovelace.toString(),
           budgetBeforeLovelace: "0",
           budgetAfterLovelace: "0",
-          detail: cp013Err.slice(0, 220),
+          detail: cp013.sanitizedMessage.slice(0, 220),
         });
 
         // 8. Operator attempts RenewBudget -> MUST REJECT (CP022)
-        const cp022Err = await expectRejection(() =>
-          firewall.buildRenewBudget({
-            config,
-            payerWallet: operator.wallet,
-            vaultUtxo: vault.utxo,
-            newBudgetLovelace: 200n * ADA,
-            overrideSigner: config.operator,
-          }),
+        const cp022 = await expectClassifiedRejection(
+          () =>
+            adversarial.buildAdversarialRenewBudget({
+              config,
+              payerWallet: operator.wallet,
+              vaultUtxo: vault.utxo,
+              newBudgetLovelace: 200n * ADA,
+              overrideSigner: config.operator,
+            }),
+          "VALIDATOR_PHASE2",
         );
         records.push({
           step: "07_Renew_ByOperator_Rejected",
@@ -592,19 +603,21 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           capitalAfterLovelace: vault.lovelace.toString(),
           budgetBeforeLovelace: "0",
           budgetAfterLovelace: "0",
-          detail: cp022Err.slice(0, 220),
+          detail: cp022.sanitizedMessage.slice(0, 220),
         });
 
         // 9. Deposit: negative inflation attempt (CP026) then valid +50 ADA deposit (CP025)
-        const cp026Err = await expectRejection(() =>
-          firewall.buildDeposit({
-            config,
-            payerWallet: operator.wallet,
-            vaultUtxo: vault.utxo,
-            depositLovelace: 50n * ADA,
-            signerCredential: config.operator,
-            overrideNextDatum: { ...vault.datum, remainingBudget: 50n * ADA },
-          }),
+        const cp026 = await expectClassifiedRejection(
+          () =>
+            adversarial.buildAdversarialDeposit({
+              config,
+              payerWallet: operator.wallet,
+              vaultUtxo: vault.utxo,
+              depositLovelace: 50n * ADA,
+              signerCredential: config.operator,
+              overrideNextDatum: { ...vault.datum, remainingBudget: 50n * ADA },
+            }),
+          "VALIDATOR_PHASE2",
         );
         records.push({
           step: "08a_Deposit_BudgetInflation_Rejected",
@@ -619,7 +632,7 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           capitalAfterLovelace: vault.lovelace.toString(),
           budgetBeforeLovelace: "0",
           budgetAfterLovelace: "0",
-          detail: cp026Err.slice(0, 220),
+          detail: cp026.sanitizedMessage.slice(0, 220),
         });
 
         const depPrev = vault;
@@ -734,15 +747,17 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
         const pausedSettings = await settings.fetch();
         expect(pausedSettings.state.paused).toBe(true);
 
-        const cp037Err = await expectRejection(() =>
-          firewall.buildSpend({
-            config,
-            payerWallet: operator.wallet,
-            vaultUtxo: vault.utxo,
-            debitLovelace: 10n * ADA,
-            recipientAddress: recipient.address,
-            settingsUtxo: pausedSettings.utxo,
-          }),
+        const cp037 = await expectClassifiedRejection(
+          () =>
+            firewall.buildSpend({
+              config,
+              payerWallet: operator.wallet,
+              vaultUtxo: vault.utxo,
+              debitLovelace: 10n * ADA,
+              recipientAddress: recipient.address,
+              settingsUtxo: pausedSettings.utxo,
+            }),
+          "VALIDATOR_PHASE2",
         );
         records.push({
           step: "11_Settings_Pause_Blocks_Spend",
@@ -758,17 +773,19 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           capitalAfterLovelace: vault.lovelace.toString(),
           budgetBeforeLovelace: vault.datum.remainingBudget.toString(),
           budgetAfterLovelace: vault.datum.remainingBudget.toString(),
-          detail: cp037Err.slice(0, 220),
+          detail: cp037.sanitizedMessage.slice(0, 220),
         });
 
         // 13. Negative Recover checks: by Operator (CP028) & wrong destination (CP029)
-        const cp028Err = await expectRejection(() =>
-          firewall.buildRecover({
-            config,
-            payerWallet: operator.wallet,
-            vaultUtxo: vault.utxo,
-            overrideSigner: config.operator,
-          }),
+        const cp028 = await expectClassifiedRejection(
+          () =>
+            adversarial.buildAdversarialRecover({
+              config,
+              payerWallet: operator.wallet,
+              vaultUtxo: vault.utxo,
+              overrideSigner: config.operator,
+            }),
+          "VALIDATOR_PHASE2",
         );
         records.push({
           step: "12a_Recover_ByOperator_Rejected",
@@ -783,16 +800,18 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           capitalAfterLovelace: vault.lovelace.toString(),
           budgetBeforeLovelace: vault.datum.remainingBudget.toString(),
           budgetAfterLovelace: vault.datum.remainingBudget.toString(),
-          detail: cp028Err.slice(0, 220),
+          detail: cp028.sanitizedMessage.slice(0, 220),
         });
 
-        const cp029Err = await expectRejection(() =>
-          firewall.buildRecover({
-            config,
-            payerWallet: recovery.wallet,
-            vaultUtxo: vault.utxo,
-            overrideDestination: recipient.address,
-          }),
+        const cp029 = await expectClassifiedRejection(
+          () =>
+            adversarial.buildAdversarialRecover({
+              config,
+              payerWallet: recovery.wallet,
+              vaultUtxo: vault.utxo,
+              overrideDestination: recipient.address,
+            }),
+          "VALIDATOR_PHASE2",
         );
         records.push({
           step: "12b_Recover_WrongDestination_Rejected",
@@ -807,7 +826,7 @@ async function expectRejection(fn: () => Promise<unknown>): Promise<string> {
           capitalAfterLovelace: vault.lovelace.toString(),
           budgetBeforeLovelace: vault.datum.remainingBudget.toString(),
           budgetAfterLovelace: vault.datum.remainingBudget.toString(),
-          detail: cp029Err.slice(0, 220),
+          detail: cp029.sanitizedMessage.slice(0, 220),
         });
 
         // 14. Terminal Recovery while Settings is PAUSED (CP027, CP030, CP032, CP040)

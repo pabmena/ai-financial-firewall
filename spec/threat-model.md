@@ -18,11 +18,23 @@ This threat model defines the boundaries enforced by the C11 V4 deterministic on
 | Inconsistent state transitions / double satisfaction | Multiple script inputs, multiple continuations, missing continuation, NFT substitution, foreign assets, hidden mint/burn, governance/staking side-effects | Single script input check, single script output check, `without_lovelace == NFT`, `tx.mint == zero` on continuations, `stake_credential == None`, strict tx hygiene (`CP016`–`CP019`, `CP034`–`CP036`). |
 | Budget replenishment bypass | Deposit trying to restore `remaining_budget`, or Burn used to bypass Spend | `Deposit` enforces `next_datum == datum`; `BurnVault` requires `recovery_authority` + authenticated vault input (`CP026`, `CP031`). |
 
-## 3. Threats Outside Core Protocol Guarantee
+## 3. Single-Authority Compromise Impact & Independence Matrix
 
-- Simultaneous compromise of independent authorities (`operator` + `renewal_authority` + `recovery_authority`).
+Each role protects a distinct boundary. Compromising a single independent authority does **not** require simultaneous compromise of all roles to affect the specific property that role governs:
+
+| Compromised Role (Alone) | Impact / Blast Radius | Boundaries That Still Hold |
+|---|---|---|
+| **Operator** | Can spend up to `remaining_budget` in the current epoch while `Settings` is unpaused. | Cannot exceed MAOB, cannot trigger `RenewBudget`, `Recover`, or `BurnVault`, cannot unpause `Settings`, cannot alter authorities or `recovery_destination`. |
+| **Renewal Authority** | Can authorize `RenewBudget` (new epoch and higher MAOB) outside intended organizational policy. | Cannot execute `Spend` without `Operator`, cannot execute `Recover`, cannot modify `recovery_destination` or roles. |
+| **Recovery Authority** | Can trigger terminal `Recover` + `BurnVault`, ending vault operations early (availability impact). | Funds can **only** flow to the immutable `recovery_destination` (`non_dest_out <= external_in`); cannot redirect funds to an arbitrary address. |
+| **Recovery Destination** | Gains custody of evacuated funds *if and only if* `Recovery Authority` executes `Recover`. | Cannot initiate `Spend`, `RenewBudget`, or `Recover` on its own. |
+| **Settings Authority** | Can pause ordinary `Spend` operations (operational liveness impact). | Cannot alter MAOB, epoch, or authorities; cannot block `Recovery Authority` from executing terminal `Recover`. |
+
+## 4. Threats Outside Core Protocol Guarantee
+
+- Simultaneous compromise of paired roles that jointly control spending and renewal (e.g., `Operator` + `Renewal Authority`) or evacuation and destination (`Recovery Authority` + `Recovery Destination`).
 - Unknown Cardano ledger, Plutus VM, or node consensus vulnerabilities.
 - Undetected bugs in validator logic or compiler toolchain.
 - Loss of independent recovery/renewal private keys by the treasury owner.
 - Funds held outside the authenticated vault UTxO.
-- External RPC/indexer availability (Koios, Blockfrost, Demeter) — affects liveness of third-party queries, not on-chain safety.
+- Availability of external RPC/indexer providers (Koios, Blockfrost, Demeter) — affects third-party query/submission liveness, not on-chain safety.

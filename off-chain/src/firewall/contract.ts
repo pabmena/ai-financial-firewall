@@ -62,11 +62,11 @@ export type FirewallContractInput = {
 };
 
 /**
- * Off-chain MeshJS v2 transaction builders for AI Financial Firewall (C11 V4).
+ * Browser-safe production transaction builders for AI Financial Firewall (C11 V4).
  *
- * On-chain Plutus V3 validators remain the sole financial authority; these
- * builders compose transactions and expose optional override fields strictly
- * for adversarial/negative test construction on local Devnet.
+ * Adversarial override hooks are strictly isolated in `./testing.ts` and are
+ * NOT exposed by this class. On-chain Plutus V3 validators remain the sole
+ * authoritative financial boundary.
  */
 export class FinancialFirewallContract {
   private readonly provider: GiftCardProvider;
@@ -79,10 +79,6 @@ export class FinancialFirewallContract {
     this.compiledCode = getFirewallCompiledCode(input.blueprint);
   }
 
-  /**
-   * Derive parameterized multivalidator CBOR, policyId (=== scriptHash), and
-   * enterprise script address (no stake credential).
-   */
   getScripts(config: FirewallConfig): FirewallScripts {
     const paramJson = encodeFirewallConfigJson(config);
     const scriptCbor = applyParamsToScript(this.compiledCode, [paramJson], "JSON");
@@ -100,9 +96,6 @@ export class FinancialFirewallContract {
     };
   }
 
-  /**
-   * Locate the live authenticated vault UTxO holding the state NFT.
-   */
   async findVaultUtxo(config: FirewallConfig): Promise<{
     utxo: UTxO;
     datum: VaultDatum;
@@ -124,27 +117,20 @@ export class FinancialFirewallContract {
     };
   }
 
-  /**
-   * Initialize the treasury vault: consume seed UTxO, mint 1 state NFT, and
-   * lock initial capital + Epoch 1 MAOB inline datum.
-   */
   async buildInitialize(params: {
     config: FirewallConfig;
     payerWallet: TxWallet;
     seedUtxo: UTxO;
     capitalLovelace: bigint;
     initialBudgetLovelace: bigint;
-    overrideSigner?: LibraryCredential;
-    overrideDatum?: VaultDatum;
   }): Promise<{ built: BuiltTx; scripts: FirewallScripts; initDatum: VaultDatum }> {
     const scripts = this.getScripts(params.config);
-    const initDatum: VaultDatum = params.overrideDatum ?? {
+    const initDatum: VaultDatum = {
       stateVersion: FIREWALL_STATE_VERSION,
       epoch: 1n,
       initialBudget: params.initialBudgetLovelace,
       remainingBudget: params.initialBudgetLovelace,
     };
-    const authCred = params.overrideSigner ?? params.config.renewalAuthority;
 
     const parts: PartEntry[] = [
       spend.pubKey({ utxo: params.seedUtxo, label: "seedUtxo" }),
@@ -162,46 +148,37 @@ export class FinancialFirewallContract {
         datum: { type: "inline", data: encodeVaultDatum(initDatum) },
         label: "vaultInit",
       }),
-      ...authorizationParts(authCred, undefined),
+      ...authorizationParts(params.config.renewalAuthority, undefined),
     ];
 
     const built = await this.builder.build(parts, { payer: params.payerWallet });
     return { built, scripts, initDatum };
   }
 
-  /**
-   * Ordinary Spend: debit vault capital within remaining MAOB, gated by
-   * operator authorization and ContractsLibrary Settings pause state.
-   * Transaction fees are paid by `payerWallet` (external UTxOs).
-   */
   async buildSpend(params: {
     config: FirewallConfig;
     payerWallet: TxWallet;
     vaultUtxo: UTxO;
     debitLovelace: bigint;
     recipientAddress: string;
-    settingsUtxo?: UTxO;
-    overrideDeclaredDebit?: bigint;
-    overrideNextDatum?: VaultDatum;
-    overrideSigner?: LibraryCredential | null;
+    settingsUtxo: UTxO;
   }): Promise<{ built: BuiltTx; nextDatum: VaultDatum; nextCapitalLovelace: bigint }> {
     const scripts = this.getScripts(params.config);
     const prevDatum = decodeVaultDatum(params.vaultUtxo.output.plutusData!);
     const prevCapital = utxoLovelace(params.vaultUtxo);
     const nextCapitalLovelace = prevCapital - params.debitLovelace;
-    const nextDatum: VaultDatum = params.overrideNextDatum ?? {
+    const nextDatum: VaultDatum = {
       stateVersion: prevDatum.stateVersion,
       epoch: prevDatum.epoch,
       initialBudget: prevDatum.initialBudget,
       remainingBudget: prevDatum.remainingBudget - params.debitLovelace,
     };
-    const declaredDebit = params.overrideDeclaredDebit ?? params.debitLovelace;
 
     const parts: PartEntry[] = [
       spend.plutus({
         utxo: params.vaultUtxo,
         script: { code: scripts.scriptCbor, version: LANGUAGE_VERSION },
-        redeemer: { data: encodeSpendRedeemer(declaredDebit) },
+        redeemer: { data: encodeSpendRedeemer(params.debitLovelace) },
         label: "vaultSpend",
       }),
       output({
@@ -218,38 +195,25 @@ export class FinancialFirewallContract {
         value: { lovelace: params.debitLovelace },
         label: "spendRecipient",
       }),
+      referenceInput({ utxo: params.settingsUtxo, label: "settings" }),
+      ...authorizationParts(params.config.operator, undefined),
     ];
-
-    if (params.settingsUtxo) {
-      parts.push(referenceInput({ utxo: params.settingsUtxo, label: "settings" }));
-    }
-
-    if (params.overrideSigner !== null) {
-      const authCred = params.overrideSigner ?? params.config.operator;
-      parts.push(...authorizationParts(authCred, undefined));
-    }
 
     const built = await this.builder.build(parts, { payer: params.payerWallet });
     return { built, nextDatum, nextCapitalLovelace };
   }
 
-  /**
-   * Deposit additional capital into the vault without increasing MAOB or
-   * changing the authorization epoch.
-   */
   async buildDeposit(params: {
     config: FirewallConfig;
     payerWallet: TxWallet;
     vaultUtxo: UTxO;
     depositLovelace: bigint;
     signerCredential?: LibraryCredential;
-    overrideNextDatum?: VaultDatum;
   }): Promise<{ built: BuiltTx; nextDatum: VaultDatum; nextCapitalLovelace: bigint }> {
     const scripts = this.getScripts(params.config);
     const prevDatum = decodeVaultDatum(params.vaultUtxo.output.plutusData!);
     const prevCapital = utxoLovelace(params.vaultUtxo);
     const nextCapitalLovelace = prevCapital + params.depositLovelace;
-    const nextDatum = params.overrideNextDatum ?? prevDatum;
     const authCred = params.signerCredential ?? params.config.operator;
 
     const parts: PartEntry[] = [
@@ -265,32 +229,25 @@ export class FinancialFirewallContract {
           lovelace: nextCapitalLovelace,
           [scripts.stateAssetUnit]: 1n,
         },
-        datum: { type: "inline", data: encodeVaultDatum(nextDatum) },
+        datum: { type: "inline", data: encodeVaultDatum(prevDatum) },
         label: "vaultContinuation",
       }),
       ...authorizationParts(authCred, undefined),
     ];
 
     const built = await this.builder.build(parts, { payer: params.payerWallet });
-    return { built, nextDatum, nextCapitalLovelace };
+    return { built, nextDatum: prevDatum, nextCapitalLovelace };
   }
 
-  /**
-   * RenewBudget: independent Renewal Authority increments epoch and sets a new
-   * explicit MAOB without withdrawing capital.
-   */
   async buildRenewBudget(params: {
     config: FirewallConfig;
     payerWallet: TxWallet;
     vaultUtxo: UTxO;
     newBudgetLovelace: bigint;
-    overrideSigner?: LibraryCredential | null;
-    overrideVaultOutLovelace?: bigint;
   }): Promise<{ built: BuiltTx; nextDatum: VaultDatum; nextCapitalLovelace: bigint }> {
     const scripts = this.getScripts(params.config);
     const prevDatum = decodeVaultDatum(params.vaultUtxo.output.plutusData!);
     const prevCapital = utxoLovelace(params.vaultUtxo);
-    const nextCapitalLovelace = params.overrideVaultOutLovelace ?? prevCapital;
     const nextDatum: VaultDatum = {
       stateVersion: prevDatum.stateVersion,
       epoch: prevDatum.epoch + 1n,
@@ -308,38 +265,30 @@ export class FinancialFirewallContract {
       output({
         address: scripts.vaultAddress,
         value: {
-          lovelace: nextCapitalLovelace,
+          lovelace: prevCapital,
           [scripts.stateAssetUnit]: 1n,
         },
         datum: { type: "inline", data: encodeVaultDatum(nextDatum) },
         label: "vaultContinuation",
       }),
+      ...authorizationParts(params.config.renewalAuthority, undefined),
     ];
 
-    if (params.overrideSigner !== null) {
-      const authCred = params.overrideSigner ?? params.config.renewalAuthority;
-      parts.push(...authorizationParts(authCred, undefined));
-    }
-
     const built = await this.builder.build(parts, { payer: params.payerWallet });
-    return { built, nextDatum, nextCapitalLovelace };
+    return { built, nextDatum, nextCapitalLovelace: prevCapital };
   }
 
   /**
-   * Terminal Recover: independent Recovery Authority burns the state NFT and
-   * evacuates 100% of vault capital to `config.recoveryDestination` (independent
-   * of MAOB remaining_budget and ContractsLibrary Settings state).
+   * Legitimate terminal recovery builder targeting 100% capital delivery to
+   * `config.recoveryDestination` with fees funded externally by `payerWallet`.
    */
   async buildRecover(params: {
     config: FirewallConfig;
     payerWallet: TxWallet;
     vaultUtxo: UTxO;
-    overrideSigner?: LibraryCredential | null;
-    overrideDestination?: string;
   }): Promise<{ built: BuiltTx; recoveredLovelace: bigint }> {
     const scripts = this.getScripts(params.config);
     const recoveredLovelace = utxoLovelace(params.vaultUtxo);
-    const destination = params.overrideDestination ?? params.config.recoveryDestination;
 
     const parts: PartEntry[] = [
       spend.plutus({
@@ -354,16 +303,12 @@ export class FinancialFirewallContract {
         assets: { [params.config.stateTokenNameHex]: -1n },
       }),
       output({
-        address: destination,
+        address: params.config.recoveryDestination,
         value: { lovelace: recoveredLovelace },
         label: "recoveryDestination",
       }),
+      ...authorizationParts(params.config.recoveryAuthority, undefined),
     ];
-
-    if (params.overrideSigner !== null) {
-      const authCred = params.overrideSigner ?? params.config.recoveryAuthority;
-      parts.push(...authorizationParts(authCred, undefined));
-    }
 
     const built = await this.builder.build(parts, { payer: params.payerWallet });
     return { built, recoveredLovelace };
