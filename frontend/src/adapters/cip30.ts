@@ -1,5 +1,5 @@
 import type { AuthorityRole, VaultRolesPublic, WalletSession } from "../domain/types";
-import { checkWalletCollateral } from "../services/api";
+import { reconcileWalletUtxos } from "../services/api";
 
 export interface Cip30Api {
   getNetworkId(): Promise<number>;
@@ -8,6 +8,10 @@ export interface Cip30Api {
   getChangeAddress(): Promise<string>;
   getUtxos(): Promise<string[] | undefined>;
   getCollateral?(): Promise<string[] | undefined>;
+  /**
+   * Per official CIP-30, `signTx` returns a CBOR hex `transaction_witness_set`
+   * (NOT a complete signed transaction).
+   */
   signTx(txCborHex: string, partialSign?: boolean): Promise<string>;
   submitTx?(txCborHex: string): Promise<string>;
 }
@@ -64,8 +68,7 @@ export function discoverCip30Wallets(): DiscoveredWallet[] {
 }
 
 // ============================================================
-// Pure browser Bech32 decoder + Cardano address hex converter
-// (zero Node deps; extracts 28-byte payment key hash safely)
+// Pure browser Bech32 & CIP-30 CBOR TransactionUnspentOutput decoder
 // ============================================================
 const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
@@ -82,6 +85,40 @@ function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+/**
+ * Pure-browser CBOR decoder extracting `txHash#outputIndex` from a standard
+ * CIP-30 `TransactionUnspentOutput` CBOR hex string:
+ *   array(2)[ array(2)[ bytes(32) txHash, uint outputIndex ], output ]
+ * (QA007-05: decodes the wallet's ACTUAL reported UTxOs without replacing them.)
+ */
+export function decodeCip30UtxoInputRef(utxoCborHex: string): {
+  txHash: string;
+  outputIndex: number;
+  ref: string;
+} | null {
+  const clean = utxoCborHex.trim().toLowerCase();
+  if (!/^[0-9a-f]{72,}$/.test(clean) || clean.length % 2 !== 0) return null;
+  const bytes = hexToBytes(clean);
+
+  // Expect outer array(2) = 0x82, inner input array(2) = 0x82, byte string len 32 = 0x58 0x20
+  if (bytes[0] !== 0x82 || bytes[1] !== 0x82 || bytes[2] !== 0x58 || bytes[3] !== 0x20) {
+    return null;
+  }
+  const txHash = bytesToHex(bytes.slice(4, 36));
+  const idxHead = bytes[36];
+  let outputIndex: number;
+  if (idxHead < 24) {
+    outputIndex = idxHead;
+  } else if (idxHead === 0x18 && bytes.length > 37) {
+    outputIndex = bytes[37];
+  } else if (idxHead === 0x19 && bytes.length > 38) {
+    outputIndex = (bytes[37] << 8) | bytes[38];
+  } else {
+    return null;
+  }
+  return { txHash, outputIndex, ref: `${txHash}#${outputIndex}` };
 }
 
 function convertBits(data: number[], fromBits: number, toBits: number, pad: boolean): number[] {
@@ -150,10 +187,6 @@ export function decodeBech32Payload(bech32: string): { hrp: string; bytes: Uint8
   return { hrp, bytes };
 }
 
-/**
- * Convert a CIP-30 hex address (or already Bech32 address) to Bech32 and extract
- * its 28-byte payment key hash + header network tag.
- */
 export function parseCardanoAddress(rawAddress: string): {
   bech32: string;
   paymentKeyHash: string | null;
@@ -214,11 +247,15 @@ export const EMPTY_WALLET_SESSION: WalletSession = {
   mainnetBlocked: false,
   networkMismatchReason: null,
   address: null,
+  addresses: [],
   paymentKeyHash: null,
   utxoCount: 0,
   utxoRefs: [],
+  walletReportedUtxoCborHexes: [],
+  staleUtxoRefs: [],
   collateralCount: 0,
   collateralCheck: null,
+  reconciliation: null,
   authorityRole: "READ_ONLY",
 };
 
@@ -234,8 +271,41 @@ export function disconnectCip30Session(): WalletSession {
 }
 
 /**
- * Connect to a CIP-30 browser wallet with strict Mainnet protection and
- * Preview vs Preprod UTxO consistency checks (RUN007-F03 & RUN006-OBS-LACE-001).
+ * Re-verify wallet network & active account right before signing (FC023).
+ * Detects silent network switch (Testnet -> Mainnet) or account switch after preflight.
+ */
+export async function verifyWalletUnchangedBeforeSign(params: {
+  api: Cip30Api;
+  expectedNetworkId: number;
+  expectedAddress: string;
+}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const liveNetId = await params.api.getNetworkId();
+  if (liveNetId === 1) {
+    return {
+      ok: false,
+      reason: "MAINNET BLOCKED: Wallet switched to Mainnet after preflight review. Signing aborted.",
+    };
+  }
+  if (liveNetId !== params.expectedNetworkId) {
+    return {
+      ok: false,
+      reason: `Network changed after preflight (expected networkId=${params.expectedNetworkId}, live=${liveNetId}). Re-run preflight.`,
+    };
+  }
+  const changeRaw = await params.api.getChangeAddress();
+  const liveAddr = parseCardanoAddress(changeRaw).bech32;
+  if (liveAddr !== params.expectedAddress) {
+    return {
+      ok: false,
+      reason: `Wallet account changed after preflight (expected ${params.expectedAddress.slice(0, 18)}..., live ${liveAddr.slice(0, 18)}...). Reconnect and re-run preflight.`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Connect to a CIP-30 wallet, decode its ACTUAL reported CBOR UTxOs across all
+ * addresses, and reconcile them against the authorized blockchain provider (QA007-05).
  */
 export async function connectCip30Wallet(
   walletKey: string,
@@ -255,21 +325,30 @@ export async function connectCip30Wallet(
     api = await descriptor.enable();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.toLowerCase().includes("reject") || msg.toLowerCase().includes("cancel") || msg.toLowerCase().includes("decline")) {
+    if (
+      msg.toLowerCase().includes("reject") ||
+      msg.toLowerCase().includes("cancel") ||
+      msg.toLowerCase().includes("decline")
+    ) {
       throw new Error("Wallet connection rejected by user. Console remains in Read-only mode.");
     }
     throw new Error(`Unable to unlock or enable ${descriptor.name}: ${msg}`);
   }
 
   const networkId = await api.getNetworkId();
-  const used = await api.getUsedAddresses();
-  const rawAddr = used?.[0] || (await api.getChangeAddress());
-  const parsed = parseCardanoAddress(rawAddr);
-  const walletUtxos = (await api.getUtxos()) ?? [];
+  const usedRaw = (await api.getUsedAddresses()) ?? [];
+  const changeRaw = await api.getChangeAddress();
+  const allRaw = Array.from(new Set([...usedRaw, changeRaw].filter(Boolean)));
+  const parsedList = allRaw.map(parseCardanoAddress);
+  const primary = parsedList[0] ?? parseCardanoAddress(changeRaw);
+  const addresses = Array.from(new Set(parsedList.map((p) => p.bech32)));
+
+  const walletUtxoHexes = (await api.getUtxos()) ?? [];
   const walletCollateral = api.getCollateral ? ((await api.getCollateral()) ?? []) : [];
 
-  // Hard Mainnet block: CIP-30 networkId === 1 OR address header/prefix is Mainnet
-  const mainnetBlocked = networkId === 1 || parsed.networkTag === 1 || parsed.bech32.startsWith("addr1");
+  // Hard Mainnet block across all addresses & networkId
+  const mainnetBlocked =
+    networkId === 1 || parsedList.some((p) => p.networkTag === 1 || p.bech32.startsWith("addr1"));
   if (mainnetBlocked) {
     activeCip30Api = null;
     return {
@@ -280,32 +359,65 @@ export async function connectCip30Wallet(
       mainnetBlocked: true,
       networkMismatchReason:
         "MAINNET BLOCKED: This hackathon console strictly prohibits Cardano Mainnet. Switch your wallet to Cardano Preprod Testnet (network magic 1).",
-      address: parsed.bech32,
-      paymentKeyHash: parsed.paymentKeyHash,
-      utxoCount: walletUtxos.length,
+      address: primary.bech32,
+      addresses,
+      paymentKeyHash: primary.paymentKeyHash,
+      utxoCount: walletUtxoHexes.length,
       utxoRefs: [],
+      walletReportedUtxoCborHexes: [],
+      staleUtxoRefs: [],
       collateralCount: walletCollateral.length,
       collateralCheck: null,
+      reconciliation: null,
       authorityRole: "READ_ONLY",
     };
   }
 
-  // Complementary Preview vs Preprod & Stale UTxO verification via Preprod provider
-  let collateralCheck = null;
+  // Decode ACTUAL CBOR UTxO references reported by wallet (never replaced by provider UTxOs!)
+  const decodedRefs: string[] = [];
+  const validCborHexes: string[] = [];
+  for (const hex of walletUtxoHexes) {
+    const dec = decodeCip30UtxoInputRef(hex);
+    if (dec) {
+      decodedRefs.push(dec.ref);
+      validCborHexes.push(hex);
+    }
+  }
+
+  // Reconcile actual wallet UTxOs against authoritative provider across ALL wallet addresses
+  let reconciliation = null;
   let networkMismatchReason: string | null = null;
   try {
-    collateralCheck = await checkWalletCollateral(parsed.bech32);
-    // If CIP-30 wallet reports UTxOs on Testnet (networkId === 0) but Preprod provider sees 0 UTxOs,
-    // the wallet is likely pointed at Cardano Preview (magic 2) or has stale UTxOs.
-    if (walletUtxos.length > 0 && collateralCheck.utxoRefs.length === 0) {
+    reconciliation = await reconcileWalletUtxos({
+      addresses,
+      walletUtxoCborHexes: validCborHexes,
+      walletUtxoRefs: decodedRefs,
+    });
+    if (!reconciliation.reconciled && reconciliation.reason) {
+      networkMismatchReason = reconciliation.reason;
+    } else if (walletUtxoHexes.length > 0 && reconciliation.providerLiveRefs.length === 0) {
       networkMismatchReason =
-        "NETWORK MISMATCH (Preview vs Preprod): Wallet reports Testnet UTxOs (networkId=0) that do not exist on Cardano Preprod (magic 1). Verify Lace is set to Preprod, not Preview. Signing is blocked.";
+        "NETWORK MISMATCH (Preview vs Preprod): Wallet reports Testnet UTxOs (networkId=0) that do not exist on the configured network.";
     }
   } catch (err) {
-    networkMismatchReason = `Unable to reconcile wallet UTxOs against Preprod provider: ${err instanceof Error ? err.message : String(err)}`;
+    networkMismatchReason = `Unable to reconcile wallet UTxOs against provider: ${
+      err instanceof Error ? err.message : String(err)
+    }`;
   }
 
   activeCip30Api = networkMismatchReason ? null : api;
+
+  const collateralCheck = reconciliation
+    ? {
+        ok: true,
+        checkedAtUtc: reconciliation.checkedAtUtc,
+        network: reconciliation.network,
+        address: primary.bech32,
+        totalBalanceLovelace: reconciliation.totalProviderBalanceLovelace,
+        utxoRefs: reconciliation.providerLiveRefs,
+        collateral: reconciliation.collateral,
+      }
+    : null;
 
   return {
     connected: true,
@@ -314,12 +426,16 @@ export async function connectCip30Wallet(
     networkId,
     mainnetBlocked: false,
     networkMismatchReason,
-    address: parsed.bech32,
-    paymentKeyHash: parsed.paymentKeyHash,
-    utxoCount: collateralCheck ? collateralCheck.utxoRefs.length : walletUtxos.length,
-    utxoRefs: collateralCheck ? collateralCheck.utxoRefs : [],
+    address: primary.bech32,
+    addresses,
+    paymentKeyHash: primary.paymentKeyHash,
+    utxoCount: reconciliation ? reconciliation.providerLiveRefs.length : walletUtxoHexes.length,
+    utxoRefs: decodedRefs,
+    walletReportedUtxoCborHexes: validCborHexes,
+    staleUtxoRefs: reconciliation?.staleRefs ?? [],
     collateralCount: walletCollateral.length,
     collateralCheck,
-    authorityRole: resolveAuthorityRole(parsed.paymentKeyHash, roles, settingsAuthKeyHash),
+    reconciliation,
+    authorityRole: resolveAuthorityRole(primary.paymentKeyHash, roles, settingsAuthKeyHash),
   };
 }

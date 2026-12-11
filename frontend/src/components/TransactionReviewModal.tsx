@@ -34,6 +34,7 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
   const canSign =
     review.reviewState === "READY_FOR_SIGNATURE" &&
     review.evaluation.passed &&
+    Boolean(review.preflightId) &&
     Boolean(review.unsignedTxCbor) &&
     !review.isPublicDemoProtected;
 
@@ -53,8 +54,8 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
               Pre-Signature Transaction Review
             </h2>
             <p className="section-desc" style={{ marginTop: 2 }}>
-              Inspect exact on-chain impact before signing. Reviewed parameters are locked to the
-              transaction hash.
+              Bound to server preflight session ({review.preflightId ?? "unassigned"}). CIP-30
+              witnesses are assembled and verified against this exact body before submission.
             </p>
           </div>
           <button type="button" className="btn btn-sm" onClick={onClose} aria-label="Close review">
@@ -132,7 +133,7 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
               </>
             )}
 
-            <div className="kv-key">Source Vault</div>
+            <div className="kv-key">Target Vault / Script</div>
             <div className="kv-val mono">{formatShortHash(review.vaultAddress, 18, 12)}</div>
 
             <div className="kv-key">Required Authority</div>
@@ -158,9 +159,9 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
               {review.epochBefore} → {review.epochProjected}
             </div>
 
-            <div className="kv-key">Estimated Network Fee</div>
+            <div className="kv-key">Network Fee</div>
             <div className="kv-val mono">
-              ~{formatLovelaceToAda(review.estimatedFeeLovelace, 6)} tADA (external fee payer)
+              {formatLovelaceToAda(review.estimatedFeeLovelace, 6)} tADA (external fee payer)
             </div>
 
             <div className="kv-key">Collateral Input</div>
@@ -175,7 +176,9 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
             {review.txHash && (
               <>
                 <div className="kv-key">Locked TX Hash</div>
-                <div className="kv-val mono">{review.txHash}</div>
+                <div className="kv-val mono" data-testid="tx-review-hash">
+                  {review.txHash}
+                </div>
               </>
             )}
           </div>
@@ -195,8 +198,8 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
             {isSigning
               ? "Awaiting CIP-30 Signature..."
               : review.isPublicDemoProtected
-                ? "Public Demo Vault Protected (Read-Only)"
-                : "Sign with CIP-30 Wallet"}
+                ? "Public Demo Vault Protected (Server Read-Only)"
+                : "Sign Witness Set with CIP-30 Wallet"}
           </button>
         </div>
       </div>

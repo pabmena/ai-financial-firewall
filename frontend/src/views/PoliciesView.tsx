@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -6,30 +6,39 @@ import {
   Lock,
   PauseCircle,
   PlayCircle,
+  PlusCircle,
   Shield,
 } from "lucide-react";
 
 import { preprodExplorerAddressUrl, preprodExplorerPolicyUrl } from "../domain/serialization";
 import type {
   AuthorityRole,
+  CustomVaultEntry,
   LiveVaultData,
   TransactionReviewPayload,
   WalletSession,
 } from "../domain/types";
+import { requestTxPreflight } from "../services/api";
 
 interface PoliciesViewProps {
   liveData: LiveVaultData | null;
+  activeInstance: CustomVaultEntry | null;
   wallet: WalletSession;
   onOpenReview: (review: TransactionReviewPayload) => void;
 }
 
 export const PoliciesView: React.FC<PoliciesViewProps> = ({
   liveData,
+  activeInstance,
   wallet,
   onOpenReview,
 }) => {
+  const [busy, setBusy] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+
   const demo = liveData?.demoVault;
   const settings = liveData?.settings;
+  const isPublicProtected = Boolean(liveData?.isPublicSettingsInstance);
 
   const authorities: Array<{
     role: AuthorityRole;
@@ -92,8 +101,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       title: "Settings Authority (ContractsLibrary)",
       keyHash: settings?.authKeyHash ?? "—",
       allowed: [
-        "Propose and Apply Pause / Unpause on ContractsLibrary Settings",
-        "Halts ordinary Spend globally during incident response",
+        "Launch own ContractsLibrary Settings instance",
+        "Propose and Apply Pause / Unpause respecting real chain-time applyDelay",
       ],
       blocked: [
         "Cannot modify MAOB, Epoch, or vault capital",
@@ -104,19 +113,37 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
     },
   ];
 
-  function triggerSettingsReview(action: "pause" | "unpause") {
-    const isAuth = wallet.connected && wallet.authorityRole === "SETTINGS_AUTHORITY";
+  async function runSettingsAction(action: "launch" | "pause" | "unpause" | "apply") {
+    setSettingsError(null);
+    if (!wallet.connected || !wallet.address) {
+      setSettingsError("Connect your CIP-30 wallet first.");
+      return;
+    }
+
+    const opLabel =
+      action === "launch"
+        ? "Launch Own ContractsLibrary Settings"
+        : action === "pause"
+          ? "ContractsLibrary Settings — Propose Pause"
+          : action === "unpause"
+            ? "ContractsLibrary Settings — Propose Unpause"
+            : "ContractsLibrary Settings — Apply Pending Proposal";
+
     const review: TransactionReviewPayload = {
-      operation: action === "pause" ? "settings_pause" : "settings_unpause",
-      operationLabel:
-        action === "pause"
-          ? "ContractsLibrary Settings — Propose & Apply Pause"
-          : "ContractsLibrary Settings — Propose & Apply Unpause",
-      reviewState: isAuth ? "BLOCKED_BY_POLICY" : "INVALID_AUTHORITY",
+      operation:
+        action === "launch"
+          ? "settings_launch"
+          : action === "pause"
+            ? "settings_pause"
+            : action === "unpause"
+              ? "settings_unpause"
+              : "settings_apply",
+      operationLabel: opLabel,
+      reviewState: "BLOCKED_BY_POLICY",
       requiredAuthority: "SETTINGS_AUTHORITY",
       connectedAuthority: wallet.authorityRole,
       amountLovelace: "0",
-      vaultAddress: settings?.scriptAddress ?? "—",
+      vaultAddress: settings?.scriptAddress ?? "New Settings Script",
       vaultUtxoRef: settings?.utxoRef ?? null,
       capitalBeforeLovelace: demo?.capitalLovelace ?? "0",
       capitalProjectedLovelace: demo?.capitalLovelace ?? "0",
@@ -130,20 +157,70 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       evaluation: {
         kind: "OFFCHAIN_PREFLIGHT",
         passed: false,
-        category: isAuth ? "OFFCHAIN_VALIDATION" : "VALIDATOR_PHASE2",
-        message: isAuth
-          ? "Public Preprod Settings is shared with the active Demo Vault and protected during RUN007. Test Pause/Unpause on local Yaci Devnet."
-          : "Only the independent Settings Authority can propose or apply protocol pause transitions.",
+        message: "Evaluating ContractsLibrary Settings transaction...",
       },
       warnings: [
-        `ContractsLibrary enforces two-step Propose → Chain-Time Wait (applyDelay=${settings?.applyDelayMs ?? 0}ms) → Apply transitions without artificial clock bypass.`,
+        `ContractsLibrary enforces two-step Propose → Chain-Time Wait (applyDelay=${settings?.applyDelayMs ?? 0}ms) → Apply without clock bypass.`,
       ],
-      rejectionReason: isAuth
-        ? "Public Preprod Settings is protected to keep the Demo Vault operational (`paused=false`)."
-        : "Connected wallet is not Settings Authority.",
-      isPublicDemoProtected: true,
+      isPublicDemoProtected: action !== "launch" && isPublicProtected,
     };
-    onOpenReview(review);
+
+    if (action !== "launch" && wallet.authorityRole !== "SETTINGS_AUTHORITY") {
+      review.reviewState = "INVALID_AUTHORITY";
+      review.rejectionReason = "Connected wallet is not Settings Authority for the active Settings instance.";
+      onOpenReview(review);
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const resp = await requestTxPreflight({
+        operation:
+          action === "launch"
+            ? "settings_launch"
+            : action === "apply"
+              ? "settings_apply"
+              : "settings_propose",
+        payerAddress: wallet.address,
+        payerAddresses: wallet.addresses,
+        walletUtxoCborHexes: wallet.walletReportedUtxoCborHexes,
+        settingsManifest: activeInstance?.settingsManifest,
+        paused: action === "pause",
+        applyDelayMs: 0,
+      });
+
+      if (resp.ok) {
+        review.preflightId = resp.preflightId;
+        review.reviewState = "READY_FOR_SIGNATURE";
+        review.txHash = resp.txHash;
+        review.unsignedTxCbor = resp.unsignedTxCbor;
+        review.estimatedFeeLovelace = resp.estimatedFeeLovelace ?? "312000";
+        review.requiredSigners = resp.requiredSigners;
+        review.collateralRef = resp.collateralRef ?? review.collateralRef;
+        review.pendingSettingsManifest = resp.pendingSettingsManifest;
+        review.applyAfter = resp.applyAfter;
+        review.evaluation = resp.evaluation ?? {
+          kind: "PLUTUS_V3_REAL",
+          passed: true,
+          message: "ContractsLibrary Settings transaction evaluated.",
+        };
+      } else {
+        review.reviewState =
+          (resp.reviewState as TransactionReviewPayload["reviewState"]) || "BLOCKED_BY_POLICY";
+        review.rejectionReason = resp.error ?? "Settings preflight rejected.";
+        review.evaluation = {
+          kind: resp.category === "VALIDATOR_PHASE2" ? "PLUTUS_V3_REAL" : "OFFCHAIN_PREFLIGHT",
+          passed: false,
+          category: resp.category,
+          message: resp.error ?? "Rejected",
+        };
+      }
+      onOpenReview(review);
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -165,9 +242,9 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
           <strong>
             <Lock size={15} aria-hidden="true" /> On-Chain Security Boundary:
           </strong>{" "}
-          Frontend role badges and button states provide operational UX guidance only. Every
-          spending limit, authority witness, and recovery destination is enforced deterministically
-          on-chain by Cardano Plutus V3 validators regardless of frontend or backend integrity.
+          Frontend role badges provide operational UX guidance only. Every spending limit, authority
+          witness, and recovery destination is enforced deterministically on-chain by Cardano Plutus
+          V3 validators.
         </div>
       </div>
 
@@ -253,7 +330,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         })}
       </div>
 
-      {/* RUN007-F09 — Settings Management */}
+      {/* RUN007-F09 / QA007-04 — Real Settings Launch, Propose & Apply Management */}
       <section className="card" data-testid="settings-management">
         <div className="section-header" style={{ marginBottom: 14 }}>
           <div>
@@ -262,6 +339,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             </h3>
             <p className="section-desc">
               Global operational pause circuit-breaker authenticated via one-shot Settings NFT.
+              {isPublicProtected &&
+                " Public Preprod Settings is read-only server-side; launch your own Settings instance for independent governance."}
             </p>
           </div>
           {settings?.status === "OPERATIONAL" ? (
@@ -277,11 +356,28 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
           )}
         </div>
 
+        {settingsError && (
+          <div className="banner banner-danger" role="alert">
+            {settingsError}
+          </div>
+        )}
+
+        {settings?.pending && (
+          <div className="banner banner-warn" data-testid="settings-pending-banner">
+            <div>
+              <strong>Pending Settings Proposal On-Chain:</strong>{" "}
+              <code>pause_protocol = {String(settings.pending.paused)}</code> · Eligible to Apply
+              after POSIX <code>{settings.pending.applyAfter}</code> (
+              {new Date(settings.pending.applyAfter).toISOString()}).
+            </div>
+          </div>
+        )}
+
         <div className="kv-list" style={{ marginBottom: 16 }}>
           <div className="kv-key">Settings Policy ID</div>
           <div className="kv-val mono">
             {settings?.policyId ?? "—"}{" "}
-            {settings?.policyId && (
+            {settings?.policyId && liveData?.network === "preprod" && (
               <a
                 href={preprodExplorerPolicyUrl(settings.policyId)}
                 target="_blank"
@@ -295,7 +391,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
           <div className="kv-key">Settings Script Address</div>
           <div className="kv-val mono">
             {settings?.scriptAddress ?? "—"}{" "}
-            {settings?.scriptAddress && (
+            {settings?.scriptAddress && liveData?.network === "preprod" && (
               <a
                 href={preprodExplorerAddressUrl(settings.scriptAddress)}
                 target="_blank"
@@ -317,33 +413,48 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             {settings?.applyDelayMs ?? 0} ms (ContractsLibrary real chain-time validity window
             enforced on-chain)
           </div>
-
-          <div className="kv-key">Financial Impact</div>
-          <div className="kv-val">
-            When <code>paused = true</code>, all ordinary <code>Spend</code> transactions are
-            rejected on-chain (<code>VALIDATOR_PHASE2</code>), while independent{" "}
-            <code>Recover</code> remains available.
-          </div>
         </div>
 
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <button
             type="button"
-            className="btn"
-            onClick={() => triggerSettingsReview("pause")}
-            data-testid="settings-pause-btn"
+            className="btn btn-primary"
+            disabled={busy}
+            onClick={() => void runSettingsAction("launch")}
+            data-testid="settings-launch-btn"
           >
-            <PauseCircle size={15} aria-hidden="true" />
-            Propose &amp; Apply Pause
+            <PlusCircle size={15} aria-hidden="true" />
+            Launch Own Settings
           </button>
           <button
             type="button"
             className="btn"
-            onClick={() => triggerSettingsReview("unpause")}
+            disabled={busy}
+            onClick={() => void runSettingsAction("pause")}
+            data-testid="settings-pause-btn"
+          >
+            <PauseCircle size={15} aria-hidden="true" />
+            Propose Pause
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() => void runSettingsAction("unpause")}
             data-testid="settings-unpause-btn"
           >
             <PlayCircle size={15} aria-hidden="true" />
-            Propose &amp; Apply Unpause
+            Propose Unpause
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() => void runSettingsAction("apply")}
+            data-testid="settings-apply-btn"
+          >
+            <CheckCircle2 size={15} aria-hidden="true" />
+            Apply Pending Proposal
           </button>
         </div>
       </section>

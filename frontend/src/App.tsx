@@ -1,19 +1,25 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  decodeCip30UtxoInputRef,
   EMPTY_WALLET_SESSION,
   getActiveCip30Api,
   resolveAuthorityRole,
+  verifyWalletUnchangedBeforeSign,
 } from "./adapters/cip30";
 import { Header } from "./components/Header";
+import { InstanceSelectorBar } from "./components/InstanceSelectorBar";
 import { TransactionReviewModal } from "./components/TransactionReviewModal";
 import { WalletModal } from "./components/WalletModal";
 import type {
+  CustomVaultEntry,
   LifecycleRecord,
   LiveVaultData,
   ManifestsAuditPayload,
   NavSection,
   NetworkStatusData,
+  PublicSettingsManifest,
+  PublicVaultManifest,
   TransactionReviewPayload,
   WalletSession,
 } from "./domain/types";
@@ -21,20 +27,25 @@ import {
   fetchLiveVaults,
   fetchManifestsAndAudit,
   fetchNetworkStatus,
+  inspectCustomVault,
   queryTxStatus,
-  submitSignedTx,
+  reconcileWalletUtxos,
+  submitWitnessSet,
 } from "./services/api";
 import {
   appendLifecycleStage,
   createLifecycleRecord,
   TransactionLifecycleGuard,
 } from "./services/lifecycle";
+import { loadStoredCustomVaults, saveStoredCustomVaults } from "./services/vault-store";
 import { AboutView } from "./views/AboutView";
 import { AuditView } from "./views/AuditView";
 import { OperationsView, type OperationsSubTab } from "./views/OperationsView";
 import { OverviewView } from "./views/OverviewView";
 import { PoliciesView } from "./views/PoliciesView";
 import { RiskSentinelView } from "./views/RiskSentinelView";
+
+const PUBLIC_DEMO_ID = "public_preprod_demo";
 
 export const App: React.FC = () => {
   const [activeSection, setActiveSection] = useState<NavSection>("overview");
@@ -44,6 +55,12 @@ export const App: React.FC = () => {
   const [liveData, setLiveData] = useState<LiveVaultData | null>(null);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatusData | null>(null);
   const [manifests, setManifests] = useState<ManifestsAuditPayload | null>(null);
+  const [customInstances, setCustomInstances] = useState<CustomVaultEntry[]>(() =>
+    loadStoredCustomVaults(),
+  );
+  const [ownSettingsList, setOwnSettingsList] = useState<PublicSettingsManifest[]>([]);
+  const [activeInstanceId, setActiveInstanceId] = useState<string>(PUBLIC_DEMO_ID);
+
   const [loading, setLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [providerError, setProviderError] = useState<string | null>(null);
@@ -57,73 +74,205 @@ export const App: React.FC = () => {
 
   const lifecycleGuard = useRef(new TransactionLifecycleGuard());
 
-  const loadBlockchainState = useCallback(async () => {
-    setIsRefreshing(true);
-    try {
-      const [vaultResp, netResp, manResp] = await Promise.all([
-        fetchLiveVaults(),
-        fetchNetworkStatus(),
-        fetchManifestsAndAudit(),
-      ]);
-      setLiveData(vaultResp);
-      setNetworkStatus(netResp);
-      setManifests(manResp);
-      setProviderError(null);
-      setWallet((prev) =>
-        prev.connected && prev.paymentKeyHash
-          ? {
-              ...prev,
-              authorityRole: resolveAuthorityRole(
-                prev.paymentKeyHash,
-                vaultResp.demoVault.roles,
-                vaultResp.settings.authKeyHash,
-              ),
-            }
-          : prev,
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setProviderError(msg);
-      // Mark any existing cached snapshot explicitly as STALE
-      setLiveData((prev) => (prev ? { ...prev, stale: true } : null));
-      // Still load static repository manifests if available
-      fetchManifestsAndAudit()
-        .then(setManifests)
-        .catch(() => {});
-    } finally {
-      setLoading(false);
-      setIsRefreshing(false);
+  const allInstances = useMemo<CustomVaultEntry[]>(() => {
+    const list: CustomVaultEntry[] = [];
+    if (manifests) {
+      list.push({
+        id: PUBLIC_DEMO_ID,
+        label: "Public Preprod Demo Vault",
+        ownershipModel: "PUBLIC_DEMO",
+        vaultManifest: manifests.demoVault,
+        settingsManifest: manifests.settings,
+        addedAtUtc: manifests.demoVault.deployedAtUtc ?? "",
+      });
     }
-  }, []);
+    return [...list, ...customInstances];
+  }, [manifests, customInstances]);
+
+  const activeInstance = useMemo(
+    () => allInstances.find((i) => i.id === activeInstanceId) ?? allInstances[0] ?? null,
+    [allInstances, activeInstanceId],
+  );
+  const activeInstanceRef = useRef<CustomVaultEntry | null>(null);
+  activeInstanceRef.current = activeInstance;
+
+  const availableSettings = useMemo<PublicSettingsManifest[]>(() => {
+    const map = new Map<string, PublicSettingsManifest>();
+    if (manifests) map.set(manifests.settings.policyId, manifests.settings);
+    for (const s of ownSettingsList) map.set(s.policyId, s);
+    for (const c of customInstances) map.set(c.settingsManifest.policyId, c.settingsManifest);
+    return Array.from(map.values());
+  }, [manifests, ownSettingsList, customInstances]);
+
+  const loadBlockchainState = useCallback(
+    async (overrideInstance?: CustomVaultEntry | null) => {
+      setIsRefreshing(true);
+      try {
+        const target = overrideInstance !== undefined ? overrideInstance : activeInstanceRef.current;
+        const vaultPromise =
+          target && target.ownershipModel !== "PUBLIC_DEMO"
+            ? inspectCustomVault(target.vaultManifest, target.settingsManifest)
+            : fetchLiveVaults();
+
+        const [netResp, manResp, vaultResp] = await Promise.all([
+          fetchNetworkStatus(),
+          fetchManifestsAndAudit(),
+          vaultPromise,
+        ]);
+        setNetworkStatus(netResp);
+        setManifests(manResp);
+
+        setLiveData(vaultResp);
+        setProviderError(null);
+
+        // Re-sync live CIP-30 wallet UTxOs after every refresh / confirmed tx (QA007-05)
+        const liveApi = getActiveCip30Api();
+        let freshHexes: string[] | null = null;
+        let freshRefs: string[] | null = null;
+        if (liveApi) {
+          try {
+            const rawHexes = (await liveApi.getUtxos()) ?? [];
+            const validHexes: string[] = [];
+            const refs: string[] = [];
+            for (const h of rawHexes) {
+              const d = decodeCip30UtxoInputRef(h);
+              if (d) {
+                validHexes.push(h);
+                refs.push(d.ref);
+              }
+            }
+            freshHexes = validHexes;
+            freshRefs = refs;
+          } catch {
+            // keep existing session if wallet temporarily unavailable
+          }
+        }
+
+        setWallet((prev) => {
+          if (!prev.connected || !prev.paymentKeyHash) return prev;
+          return {
+            ...prev,
+            utxoRefs: freshRefs ?? prev.utxoRefs,
+            walletReportedUtxoCborHexes: freshHexes ?? prev.walletReportedUtxoCborHexes,
+            utxoCount: freshRefs ? freshRefs.length : prev.utxoCount,
+            authorityRole: resolveAuthorityRole(
+              prev.paymentKeyHash,
+              vaultResp.demoVault.roles,
+              vaultResp.settings.authKeyHash,
+            ),
+          };
+        });
+        void reconcileWalletUtxos;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setProviderError(msg);
+        setLiveData((prev) => (prev ? { ...prev, stale: true } : null));
+        fetchManifestsAndAudit()
+          .then(setManifests)
+          .catch(() => {});
+      } finally {
+        setLoading(false);
+        setIsRefreshing(false);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     void loadBlockchainState();
   }, [loadBlockchainState]);
+
+  async function handleSelectInstance(id: string) {
+    setActiveInstanceId(id);
+    const chosen = allInstances.find((i) => i.id === id) ?? null;
+    await loadBlockchainState(chosen);
+  }
+
+  async function handleImportInstance(
+    vaultManifest: PublicVaultManifest,
+    settingsManifest?: PublicSettingsManifest,
+    label?: string,
+  ) {
+    const resolvedSettings =
+      settingsManifest ??
+      availableSettings.find((s) => s.policyId === vaultManifest.settings.policyId) ??
+      manifests?.settings;
+    if (!resolvedSettings) {
+      throw new Error("Settings manifest required to verify imported vault instance.");
+    }
+    // Cryptographically verify policyId/address/NFT on-chain via BFF before adding!
+    const verified = await inspectCustomVault(vaultManifest, resolvedSettings);
+    const id = `custom_${vaultManifest.policyId.slice(0, 16)}`;
+    const entry: CustomVaultEntry = {
+      id,
+      label: label || `Custom Vault (${vaultManifest.policyId.slice(0, 8)})`,
+      ownershipModel:
+        manifests && resolvedSettings.policyId === manifests.settings.policyId
+          ? "SHARED_SETTINGS"
+          : "OWN_SETTINGS",
+      vaultManifest,
+      settingsManifest: resolvedSettings,
+      addedAtUtc: new Date().toISOString(),
+    };
+    setCustomInstances((prev) => {
+      const next = [entry, ...prev.filter((e) => e.id !== id)];
+      saveStoredCustomVaults(next);
+      return next;
+    });
+    setActiveInstanceId(id);
+    setLiveData(verified);
+    setProviderError(null);
+  }
 
   function handleOpenReview(review: TransactionReviewPayload) {
     setReviewPayload(review);
     const stage = review.reviewState === "READY_FOR_SIGNATURE" ? "Preflight" : "Rejected";
     const detail =
       review.reviewState === "READY_FOR_SIGNATURE"
-        ? "Preflight passed — awaiting explicit user review and signature."
+        ? `Preflight ${review.preflightId ?? ""} verified — awaiting explicit CIP-30 signature.`
         : review.rejectionReason ?? review.evaluation.message;
     setLifecycleHistory((prev) => [
-      createLifecycleRecord(review.operationLabel, stage, detail, review.txHash),
+      createLifecycleRecord(review.operationLabel, stage, detail, review.txHash, null, review.vaultUtxoRef),
       ...prev.slice(0, 19),
     ]);
   }
 
+  /**
+   * Hardened CIP-30 Witness Set Signing & Server-Verified Submission (QA007-01, QA007-02, QA007-05, QA007-06).
+   */
   async function handleConfirmSign() {
-    if (!reviewPayload || !reviewPayload.unsignedTxCbor || !reviewPayload.txHash) return;
+    if (!reviewPayload || !reviewPayload.preflightId || !reviewPayload.unsignedTxCbor || !reviewPayload.txHash) {
+      return;
+    }
     if (reviewPayload.isPublicDemoProtected) return;
 
     const api = getActiveCip30Api();
-    if (!api) {
+    if (!api || !wallet.address || wallet.networkId === null) {
       setLifecycleHistory((prev) => [
         createLifecycleRecord(
           reviewPayload.operationLabel,
-          "Rejected",
+          "Signing Failed",
           "CIP-30 wallet disconnected or blocked before signing.",
+          reviewPayload.txHash,
+        ),
+        ...prev,
+      ]);
+      setReviewPayload(null);
+      return;
+    }
+
+    // FC023: Re-verify wallet network & account did NOT change after preflight!
+    const preSignCheck = await verifyWalletUnchangedBeforeSign({
+      api,
+      expectedNetworkId: wallet.networkId,
+      expectedAddress: wallet.address,
+    });
+    if (!preSignCheck.ok) {
+      setLifecycleHistory((prev) => [
+        createLifecycleRecord(
+          reviewPayload.operationLabel,
+          "Signing Failed",
+          preSignCheck.reason,
           reviewPayload.txHash,
         ),
         ...prev,
@@ -140,29 +289,8 @@ export const App: React.FC = () => {
       setLifecycleHistory((prev) => [
         createLifecycleRecord(
           reviewPayload.operationLabel,
-          "Rejected",
+          "Submission Rejected",
           lock.reason ?? "Duplicate submission blocked.",
-          reviewPayload.txHash,
-        ),
-        ...prev,
-      ]);
-      return;
-    }
-
-    const integrity = lifecycleGuard.current.verifyReviewIntegrity(reviewPayload, {
-      operation: reviewPayload.operation,
-      amountLovelace: reviewPayload.amountLovelace,
-      recipientAddress: reviewPayload.recipientAddress,
-      vaultUtxoRef: reviewPayload.vaultUtxoRef,
-      txHash: reviewPayload.txHash,
-    });
-    if (!integrity.ok) {
-      lifecycleGuard.current.releaseLock(reviewPayload.txHash, reviewPayload.vaultUtxoRef);
-      setLifecycleHistory((prev) => [
-        createLifecycleRecord(
-          reviewPayload.operationLabel,
-          "Rejected",
-          integrity.reason ?? "Review integrity mismatch.",
           reviewPayload.txHash,
         ),
         ...prev,
@@ -174,41 +302,88 @@ export const App: React.FC = () => {
     let rec = createLifecycleRecord(
       reviewPayload.operationLabel,
       "Awaiting Signature",
-      "Waiting for explicit user consent in CIP-30 wallet...",
+      "Awaiting explicit CIP-30 witness signature in wallet...",
       reviewPayload.txHash,
+      null,
+      reviewPayload.vaultUtxoRef,
     );
     setLifecycleHistory((prev) => [rec, ...prev]);
 
+    // Step 1: Obtain CIP-30 transaction_witness_set CBOR (QA007-01)
+    let witnessSetCbor: string;
     try {
-      const signedCbor = await api.signTx(reviewPayload.unsignedTxCbor, true);
-      rec = appendLifecycleStage(rec, "Signed", "User signed transaction via CIP-30.");
+      witnessSetCbor = await api.signTx(reviewPayload.unsignedTxCbor, true);
+      rec = appendLifecycleStage(
+        rec,
+        "Signed",
+        "CIP-30 witness set returned by wallet. Assembling & verifying full transaction...",
+      );
       setLifecycleHistory((prev) => [rec, ...prev.slice(1)]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isDeclined = /reject|cancel|declin|refus/i.test(msg);
+      rec = appendLifecycleStage(
+        rec,
+        isDeclined ? "Signing Rejected" : "Signing Failed",
+        isDeclined ? `User declined CIP-30 signature: ${msg}` : `Wallet signing error: ${msg}`,
+      );
+      setLifecycleHistory((prev) => [rec, ...prev.slice(1)]);
+      lifecycleGuard.current.releaseLock(reviewPayload.txHash, reviewPayload.vaultUtxoRef);
+      setIsSigning(false);
+      return;
+    }
 
-      const sub = await submitSignedTx(signedCbor, reviewPayload.txHash);
-      if (!sub.ok || !sub.txHash) {
+    // Step 2: Send { preflightId, witnessSetCbor } to BFF for assembly, pre-submit CBOR verification & submission
+    const sub = await submitWitnessSet({
+      preflightId: reviewPayload.preflightId,
+      witnessSetCbor,
+    });
+
+    if (!sub.ok || !sub.txHash) {
+      if (sub.ambiguousSubmission) {
+        // QA007-06 / FC025-FC026: Retain double-submit lock while Submission Unknown!
+        lifecycleGuard.current.markSubmissionUnknown(
+          reviewPayload.txHash,
+          reviewPayload.vaultUtxoRef,
+        );
         rec = appendLifecycleStage(
           rec,
-          "Rejected",
-          sub.error ?? "Submission rejected by provider.",
+          "Submission Unknown",
+          sub.error ?? "Timeout during submission. Retry locked until TXID is reconciled on-chain.",
+          reviewPayload.txHash,
         );
         setLifecycleHistory((prev) => [rec, ...prev.slice(1)]);
+        setReviewPayload(null);
+        setIsSigning(false);
         return;
       }
 
       rec = appendLifecycleStage(
         rec,
-        "Submitted",
-        "Transaction submitted to Cardano network. Polling for block confirmation...",
-        sub.txHash,
-        sub.explorerUrl,
+        "Submission Rejected",
+        sub.error ?? "Submission rejected prior to or by blockchain node.",
       );
       setLifecycleHistory((prev) => [rec, ...prev.slice(1)]);
-      setReviewPayload(null);
+      lifecycleGuard.current.releaseLock(reviewPayload.txHash, reviewPayload.vaultUtxoRef);
+      setIsSigning(false);
+      return;
+    }
 
-      // Bounded polling for confirmation (never declares confirmed solely on submit)
-      let confirmed = false;
-      for (let i = 0; i < 12; i++) {
-        await new Promise((r) => setTimeout(r, 3000));
+    rec = appendLifecycleStage(
+      rec,
+      "Submitted",
+      `Assembled & verified full signed CBOR submitted (witnesses=${sub.vkeyWitnessCount ?? 1}). Polling for confirmation...`,
+      sub.txHash,
+      sub.explorerUrl,
+    );
+    setLifecycleHistory((prev) => [rec, ...prev.slice(1)]);
+    setReviewPayload(null);
+
+    // Step 3: Bounded polling for confirmation
+    let confirmed = false;
+    for (let i = 0; i < 15; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      try {
         const st = await queryTxStatus(sub.txHash);
         if (st.state === "CONFIRMED") {
           rec = appendLifecycleStage(
@@ -220,33 +395,57 @@ export const App: React.FC = () => {
           );
           setLifecycleHistory((prev) => [rec, ...prev.slice(1)]);
           confirmed = true;
+          lifecycleGuard.current.releaseLock(reviewPayload.txHash, reviewPayload.vaultUtxoRef);
+
+          // Automatically register newly launched own Settings or created Custom Vault!
+          if (sub.pendingSettingsManifest) {
+            setOwnSettingsList((prev) => [
+              sub.pendingSettingsManifest!,
+              ...prev.filter((s) => s.policyId !== sub.pendingSettingsManifest!.policyId),
+            ]);
+          }
+          if (sub.pendingVaultManifest) {
+            const linkedSettings =
+              availableSettings.find(
+                (s) => s.policyId === sub.pendingVaultManifest!.settings.policyId,
+              ) ?? manifests?.settings;
+            if (linkedSettings) {
+              await handleImportInstance(
+                sub.pendingVaultManifest,
+                linkedSettings,
+                `Custom Vault (${sub.pendingVaultManifest.policyId.slice(0, 8)})`,
+              );
+              break;
+            }
+          }
           await loadBlockchainState();
           break;
         }
+      } catch {
+        // continue bounded polling
       }
-      if (!confirmed) {
-        rec = appendLifecycleStage(
-          rec,
-          "Confirmation Unknown",
-          "Polling window elapsed. Reconcile TXID before attempting any retry.",
-          sub.txHash,
-          sub.explorerUrl,
-        );
-        setLifecycleHistory((prev) => [rec, ...prev.slice(1)]);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      rec = appendLifecycleStage(rec, "Rejected", `User declined or signing failed: ${msg}`);
-      setLifecycleHistory((prev) => [rec, ...prev.slice(1)]);
-    } finally {
-      lifecycleGuard.current.releaseLock(reviewPayload.txHash, reviewPayload.vaultUtxoRef);
-      setIsSigning(false);
     }
+
+    if (!confirmed) {
+      lifecycleGuard.current.markSubmissionUnknown(sub.txHash, reviewPayload.vaultUtxoRef);
+      rec = appendLifecycleStage(
+        rec,
+        "Confirmation Unknown",
+        "Polling window elapsed. Lock retained; click Reconcile TXID before attempting any retry.",
+        sub.txHash,
+        sub.explorerUrl,
+      );
+      setLifecycleHistory((prev) => [rec, ...prev.slice(1)]);
+    }
+    setIsSigning(false);
   }
 
   async function handleReconcileRecord(record: LifecycleRecord) {
     if (!record.txHash) return;
-    const outcome = await lifecycleGuard.current.reconcileUnknownTx(record.txHash);
+    const outcome = await lifecycleGuard.current.reconcileUnknownTx(
+      record.txHash,
+      record.vaultUtxoRef,
+    );
     setLifecycleHistory((prev) =>
       prev.map((r) =>
         r.id === record.id ? appendLifecycleStage(r, outcome.stage, outcome.detail) : r,
@@ -293,6 +492,18 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {allInstances.length > 0 &&
+          (activeSection === "overview" ||
+            activeSection === "operations" ||
+            activeSection === "policies") && (
+            <InstanceSelectorBar
+              instances={allInstances}
+              activeInstanceId={activeInstanceId}
+              onSelectInstance={(id) => void handleSelectInstance(id)}
+              onImportInstance={handleImportInstance}
+            />
+          )}
+
         {activeSection === "overview" && (
           <OverviewView
             liveData={liveData}
@@ -313,6 +524,8 @@ export const App: React.FC = () => {
             activeSubTab={opsSubTab}
             onSelectSubTab={setOpsSubTab}
             liveData={liveData}
+            activeInstance={activeInstance}
+            availableSettings={availableSettings}
             providerError={providerError}
             wallet={wallet}
             lifecycleHistory={lifecycleHistory}
@@ -324,6 +537,7 @@ export const App: React.FC = () => {
         {activeSection === "policies" && (
           <PoliciesView
             liveData={liveData}
+            activeInstance={activeInstance}
             wallet={wallet}
             onOpenReview={handleOpenReview}
           />

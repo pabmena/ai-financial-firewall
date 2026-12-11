@@ -28,8 +28,12 @@ export type TxLifecycleStage =
   | "Draft"
   | "Preflight"
   | "Awaiting Signature"
+  | "Signing Rejected"
+  | "Signing Failed"
   | "Signed"
   | "Submitted"
+  | "Submission Rejected"
+  | "Submission Unknown"
   | "Confirmed"
   | "Rejected"
   | "Expired"
@@ -42,6 +46,59 @@ export interface VaultRolesPublic {
   recoveryDestinationAddress: string;
 }
 
+export interface PublicSettingsManifest {
+  schemaVersion: "1.0.0";
+  network: "preprod";
+  networkMagic: 1;
+  deployedAtUtc?: string;
+  policyId: string;
+  tokenNameHex: string;
+  scriptAddress: string;
+  seedUtxo: { txHash: string; outputIndex: number };
+  authKeyHash: string;
+  applyDelayMs: number;
+  launchTxHash: string;
+  status: "ACTIVE";
+  representativeTxs: Record<string, string>;
+}
+
+export interface PublicVaultManifest {
+  schemaVersion: "1.0.0";
+  instanceRole: "certification_vault" | "demo_vault";
+  network: "preprod";
+  networkMagic: 1;
+  deployedAtUtc?: string;
+  sourceCommit: string;
+  blueprintSha256: string;
+  unparameterizedScriptHash: string;
+  policyId: string;
+  scriptHash: string;
+  vaultAddress: string;
+  stateTokenNameHex: string;
+  stateAssetUnit: string;
+  seedUtxo: { txHash: string; outputIndex: number };
+  roles: VaultRolesPublic;
+  settings: {
+    policyId: string;
+    tokenNameHex: string;
+    scriptAddress: string;
+  };
+  initialCapitalLovelace: string;
+  initialBudgetLovelace: string;
+  initializationTxHash: string;
+  status: "ACTIVE" | "CLOSED";
+  representativeTxs: Record<string, string>;
+}
+
+export interface CustomVaultEntry {
+  id: string;
+  label: string;
+  ownershipModel: "PUBLIC_DEMO" | "OWN_SETTINGS" | "SHARED_SETTINGS";
+  vaultManifest: PublicVaultManifest;
+  settingsManifest: PublicSettingsManifest;
+  addedAtUtc: string;
+}
+
 export interface LiveVaultData {
   ok: boolean;
   stale: boolean;
@@ -49,6 +106,8 @@ export interface LiveVaultData {
   network: "preprod" | "devnet";
   networkMagic: number;
   source: string;
+  isPublicDemoInstance?: boolean;
+  isPublicSettingsInstance?: boolean;
   demoVault: {
     active: boolean;
     status: "ACTIVE" | "CLOSED";
@@ -85,10 +144,11 @@ export interface LiveVaultData {
     applyDelayMs: number;
     utxoRef: string | null;
     paused: boolean | null;
+    pending?: { paused: boolean; applyAfter: number } | null;
     status: "OPERATIONAL" | "PAUSED" | "UNKNOWN";
     manifestVerification: { ok: boolean; errors: string[] };
   };
-  certificationVault: {
+  certificationVault?: {
     status: "CLOSED" | "ACTIVE";
     policyId: string;
     vaultAddress: string;
@@ -117,46 +177,9 @@ export interface NetworkStatusData {
 export interface ManifestsAuditPayload {
   ok: boolean;
   source: string;
-  settings: {
-    policyId: string;
-    tokenNameHex: string;
-    scriptAddress: string;
-    authKeyHash: string;
-    applyDelayMs: number;
-    launchTxHash: string;
-    status: string;
-    representativeTxs: Record<string, string>;
-  };
-  certificationVault: {
-    policyId: string;
-    scriptHash: string;
-    vaultAddress: string;
-    stateAssetUnit: string;
-    sourceCommit: string;
-    blueprintSha256: string;
-    unparameterizedScriptHash: string;
-    initialCapitalLovelace: string;
-    initialBudgetLovelace: string;
-    initializationTxHash: string;
-    status: string;
-    roles: VaultRolesPublic;
-    representativeTxs: Record<string, string>;
-  };
-  demoVault: {
-    policyId: string;
-    scriptHash: string;
-    vaultAddress: string;
-    stateAssetUnit: string;
-    sourceCommit: string;
-    blueprintSha256: string;
-    unparameterizedScriptHash: string;
-    initialCapitalLovelace: string;
-    initialBudgetLovelace: string;
-    initializationTxHash: string;
-    status: string;
-    roles: VaultRolesPublic;
-    representativeTxs: Record<string, string>;
-  };
+  settings: PublicSettingsManifest;
+  certificationVault: PublicVaultManifest;
+  demoVault: PublicVaultManifest;
   certificationJourney: Array<{
     step: number;
     operation: string;
@@ -202,6 +225,24 @@ export interface CollateralCheckResult {
   };
 }
 
+export interface WalletReconcileResult {
+  ok: boolean;
+  reconciled: boolean;
+  checkedAtUtc: string;
+  network: "preprod" | "devnet";
+  addressesChecked: string[];
+  walletReportedRefs: string[];
+  providerLiveRefs: string[];
+  validRefs: string[];
+  staleRefs: string[];
+  mixedValidAndStale: boolean;
+  previewPreprodMismatch: boolean;
+  totalProviderBalanceLovelace: string;
+  totalWalletReportedBalanceLovelace: string;
+  reason: string | null;
+  collateral: CollateralCheckResult["collateral"];
+}
+
 export interface WalletSession {
   connected: boolean;
   walletKey: string | null;
@@ -210,17 +251,31 @@ export interface WalletSession {
   mainnetBlocked: boolean;
   networkMismatchReason: string | null;
   address: string | null;
+  addresses: string[];
   paymentKeyHash: string | null;
   utxoCount: number;
   utxoRefs: string[];
+  walletReportedUtxoCborHexes: string[];
+  staleUtxoRefs: string[];
   collateralCount: number;
   collateralCheck: CollateralCheckResult | null;
+  reconciliation: WalletReconcileResult | null;
   authorityRole: AuthorityRole;
   isTestDouble?: boolean;
 }
 
 export interface TransactionReviewPayload {
-  operation: "spend" | "deposit" | "renew_budget" | "recover" | "create_vault" | "settings_pause" | "settings_unpause";
+  preflightId?: string;
+  operation:
+    | "spend"
+    | "deposit"
+    | "renew_budget"
+    | "recover"
+    | "create_vault"
+    | "settings_launch"
+    | "settings_pause"
+    | "settings_unpause"
+    | "settings_apply";
   operationLabel: string;
   reviewState: ReviewState;
   requiredAuthority: AuthorityRole;
@@ -236,6 +291,7 @@ export interface TransactionReviewPayload {
   epochBefore: string;
   epochProjected: string;
   estimatedFeeLovelace: string;
+  requiredSigners?: string[];
   collateralRef?: string | null;
   protocolStatus: "OPERATIONAL" | "PAUSED" | "UNKNOWN";
   evaluation: {
@@ -248,6 +304,9 @@ export interface TransactionReviewPayload {
   rejectionReason?: string;
   txHash?: string;
   unsignedTxCbor?: string;
+  pendingVaultManifest?: PublicVaultManifest;
+  pendingSettingsManifest?: PublicSettingsManifest;
+  applyAfter?: number;
   isPublicDemoProtected?: boolean;
 }
 
@@ -256,16 +315,14 @@ export interface LifecycleRecord {
   operationLabel: string;
   stage: TxLifecycleStage;
   txHash?: string;
+  vaultUtxoRef?: string | null;
   explorerUrl?: string | null;
   detail: string;
   updatedAtUtc: string;
   history: Array<{ stage: TxLifecycleStage; atUtc: string; detail: string }>;
 }
 
-// ============================================================
 // RUN007-F12 — AI Risk Sentinel Typed Contracts (Planned RUN008)
-// Strictly advisory: AI NEVER has signing or financial authority.
-// ============================================================
 export type RiskSeverity = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
 
 export type RiskRecommendation =

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownCircle,
@@ -17,8 +17,10 @@ import {
 } from "../domain/serialization";
 import type {
   AuthorityRole,
+  CustomVaultEntry,
   LifecycleRecord,
   LiveVaultData,
+  PublicSettingsManifest,
   TransactionReviewPayload,
   WalletSession,
 } from "../domain/types";
@@ -30,6 +32,8 @@ interface OperationsViewProps {
   activeSubTab: OperationsSubTab;
   onSelectSubTab: (tab: OperationsSubTab) => void;
   liveData: LiveVaultData | null;
+  activeInstance: CustomVaultEntry | null;
+  availableSettings: PublicSettingsManifest[];
   providerError: string | null;
   wallet: WalletSession;
   lifecycleHistory: LifecycleRecord[];
@@ -44,6 +48,8 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
   activeSubTab,
   onSelectSubTab,
   liveData,
+  activeInstance,
+  availableSettings,
   providerError,
   wallet,
   lifecycleHistory,
@@ -56,7 +62,6 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
   const [renewAda, setRenewAda] = useState("80");
   const [recoverConfirmed, setRecoverConfirmed] = useState(false);
 
-  // Create Vault wizard inputs (RUN007-F11)
   const [newCapitalAda, setNewCapitalAda] = useState("500");
   const [newMaobAda, setNewMaobAda] = useState("50");
   const [newOperatorPkh, setNewOperatorPkh] = useState(
@@ -71,14 +76,27 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
   const [newRecoveryDest, setNewRecoveryDest] = useState(
     liveData?.demoVault.roles.recoveryDestinationAddress ?? "",
   );
+  const [selectedSettingsPolicy, setSelectedSettingsPolicy] = useState(
+    activeInstance?.settingsManifest.policyId ?? "",
+  );
 
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (availableSettings.length > 0) {
+      // Automatically bind newly launched own Settings when available
+      const newest = availableSettings[availableSettings.length - 1];
+      if (!selectedSettingsPolicy || availableSettings.length > 1) {
+        setSelectedSettingsPolicy(newest.policyId);
+      }
+    }
+  }, [availableSettings]);
+
   const demo = liveData?.demoVault;
   const settings = liveData?.settings;
   const isStaleOrOffline = Boolean(!liveData || liveData.stale || providerError);
-  const isPublicPreprodDemo = liveData?.network === "preprod";
+  const isPublicProtected = Boolean(liveData?.isPublicDemoInstance);
 
   function buildReviewBase(
     operation: TransactionReviewPayload["operation"],
@@ -110,7 +128,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         message: "Off-chain preflight check failed.",
       },
       warnings: [],
-      isPublicDemoProtected: isPublicPreprodDemo && operation !== "create_vault",
+      isPublicDemoProtected: isPublicProtected && operation !== "create_vault",
     };
   }
 
@@ -120,7 +138,11 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
       setFormError("Mainnet wallet is strictly blocked. Switch wallet to Preprod Testnet.");
       return;
     }
-    if (isStaleOrOffline) {
+    if (wallet.networkMismatchReason) {
+      setFormError(`Wallet reconciliation blocked: ${wallet.networkMismatchReason}`);
+      return;
+    }
+    if (isStaleOrOffline && op !== "create") {
       const review = buildReviewBase("spend", "Blocked Operation", "OPERATOR", 0n);
       review.reviewState = liveData?.stale ? "STALE_STATE" : "PROVIDER_UNAVAILABLE";
       review.rejectionReason =
@@ -131,6 +153,9 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
 
     setBusy(true);
     try {
+      const targetVaultManifest = activeInstance?.vaultManifest;
+      const targetSettingsManifest = activeInstance?.settingsManifest;
+
       if (op === "spend") {
         let amt: bigint;
         try {
@@ -144,7 +169,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
           return;
         }
         if (!/^addr_test1[0-9a-z]{20,120}$/.test(spendRecipient.trim())) {
-          setFormError("Recipient must be a valid Cardano Preprod/Testnet Bech32 address (addr_test1...).");
+          setFormError("Recipient must be a valid Cardano Preprod/Testnet Bech32 address.");
           return;
         }
 
@@ -188,7 +213,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         if (!wallet.connected || !wallet.address || wallet.authorityRole !== "OPERATOR") {
           review.reviewState = "INVALID_AUTHORITY";
           review.rejectionReason =
-            "Connected wallet does not match the vault's immutable Operator key hash. Connect the Operator wallet to build & evaluate on-chain.";
+            "Connected wallet does not match the vault's immutable Operator key hash.";
           review.evaluation = {
             kind: "OFFCHAIN_PREFLIGHT",
             passed: false,
@@ -202,17 +227,15 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         const resp = await requestTxPreflight({
           operation: "spend",
           payerAddress: wallet.address,
+          payerAddresses: wallet.addresses,
           expectedVaultUtxoRef: demo?.utxoRef,
-          walletReportedUtxoRefs: wallet.utxoRefs,
+          walletUtxoCborHexes: wallet.walletReportedUtxoCborHexes,
+          vaultManifest: targetVaultManifest,
+          settingsManifest: targetSettingsManifest,
           amountLovelace: amt.toString(),
           recipientAddress: spendRecipient.trim(),
         });
         applyServerPreflight(review, resp);
-        if (isPublicPreprodDemo) {
-          review.warnings.push(
-            "Public Preprod Demo Vault is protected from mutation during RUN007. Use Create Vault or local Yaci Devnet to execute live mutations.",
-          );
-        }
         onOpenReview(review);
         return;
       }
@@ -246,8 +269,11 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         const resp = await requestTxPreflight({
           operation: "deposit",
           payerAddress: wallet.address,
+          payerAddresses: wallet.addresses,
           expectedVaultUtxoRef: demo?.utxoRef,
-          walletReportedUtxoRefs: wallet.utxoRefs,
+          walletUtxoCborHexes: wallet.walletReportedUtxoCborHexes,
+          vaultManifest: targetVaultManifest,
+          settingsManifest: targetSettingsManifest,
           amountLovelace: amt.toString(),
         });
         applyServerPreflight(review, resp);
@@ -280,12 +306,6 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
           review.reviewState = "INVALID_AUTHORITY";
           review.rejectionReason =
             "Only the independent Renewal Authority can authorize RenewBudget. Operator credentials are rejected on-chain (INV05/INV08).";
-          review.evaluation = {
-            kind: "OFFCHAIN_PREFLIGHT",
-            passed: false,
-            category: "VALIDATOR_PHASE2",
-            message: "Renewal Authority witness missing — rejected by Plutus V3 validator.",
-          };
           onOpenReview(review);
           return;
         }
@@ -293,8 +313,11 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         const resp = await requestTxPreflight({
           operation: "renew_budget",
           payerAddress: wallet.address,
+          payerAddresses: wallet.addresses,
           expectedVaultUtxoRef: demo?.utxoRef,
-          walletReportedUtxoRefs: wallet.utxoRefs,
+          walletUtxoCborHexes: wallet.walletReportedUtxoCborHexes,
+          vaultManifest: targetVaultManifest,
+          settingsManifest: targetSettingsManifest,
           newBudgetLovelace: amt.toString(),
         });
         applyServerPreflight(review, resp);
@@ -321,14 +344,11 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         review.warnings.push(
           "IRREVERSIBLE: Burns the unique State NFT (-1) and permanently closes this vault instance.",
         );
-        review.warnings.push(
-          "On-chain guarantee (ADR-002): recovered_out >= vault_in - fee; legitimate builder funds fees externally for 100% delivery to the fixed recovery destination.",
-        );
 
         if (!wallet.connected || !wallet.address || wallet.authorityRole !== "RECOVERY_AUTHORITY") {
           review.reviewState = "INVALID_AUTHORITY";
           review.rejectionReason =
-            "Only the independent Recovery Authority can execute terminal Recovery. Operator cannot execute or redirect recovery.";
+            "Only the independent Recovery Authority can execute terminal Recovery.";
           onOpenReview(review);
           return;
         }
@@ -336,8 +356,11 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         const resp = await requestTxPreflight({
           operation: "recover",
           payerAddress: wallet.address,
+          payerAddresses: wallet.addresses,
           expectedVaultUtxoRef: demo?.utxoRef,
-          walletReportedUtxoRefs: wallet.utxoRefs,
+          walletUtxoCborHexes: wallet.walletReportedUtxoCborHexes,
+          vaultManifest: targetVaultManifest,
+          settingsManifest: targetSettingsManifest,
         });
         applyServerPreflight(review, resp);
         onOpenReview(review);
@@ -382,7 +405,16 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
           return;
         }
 
-        const review = buildReviewBase("create_vault", "Create New Vault Instance", "RENEWAL_AUTHORITY", cap);
+        const chosenSettings =
+          availableSettings.find((s) => s.policyId === selectedSettingsPolicy) ??
+          targetSettingsManifest;
+
+        const review = buildReviewBase(
+          "create_vault",
+          "Create New Vault Instance",
+          "RENEWAL_AUTHORITY",
+          cap,
+        );
         review.capitalBeforeLovelace = "0";
         review.capitalProjectedLovelace = cap.toString();
         review.maobBeforeLovelace = "0";
@@ -395,7 +427,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         if (!wallet.connected || !wallet.address) {
           review.reviewState = "INVALID_AUTHORITY";
           review.rejectionReason =
-            "Connect your own Preprod CIP-30 wallet (with pure-ADA collateral and tADA) to initialize your own vault instance.";
+            "Connect your own Preprod/Devnet CIP-30 wallet (with pure-ADA collateral and tADA) to initialize your own vault instance.";
           onOpenReview(review);
           return;
         }
@@ -403,7 +435,9 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         const resp = await requestTxPreflight({
           operation: "create_vault",
           payerAddress: wallet.address,
-          walletReportedUtxoRefs: wallet.utxoRefs,
+          payerAddresses: wallet.addresses,
+          walletUtxoCborHexes: wallet.walletReportedUtxoCborHexes,
+          settingsManifest: chosenSettings,
           capitalLovelace: cap.toString(),
           initialBudgetLovelace: maob.toString(),
           operatorKeyHash: pkhs[0],
@@ -412,6 +446,11 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
           recoveryDestination: newRecoveryDest.trim(),
         });
         applyServerPreflight(review, resp);
+        if (resp.settingsOwnershipModel === "SHARED_SETTINGS") {
+          review.warnings.push(
+            "Shared Settings Notice: This vault links to shared ContractsLibrary Settings. Ordinary Spend can be paused by that Settings Authority; launch your own Settings in Policies for full operational independence.",
+          );
+        }
         onOpenReview(review);
       }
     } catch (err) {
@@ -426,17 +465,23 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
     resp: Awaited<ReturnType<typeof requestTxPreflight>>,
   ) {
     if (resp.ok) {
+      review.preflightId = resp.preflightId;
       review.reviewState = "READY_FOR_SIGNATURE";
       review.txHash = resp.txHash;
       review.unsignedTxCbor = resp.unsignedTxCbor;
+      review.estimatedFeeLovelace = resp.estimatedFeeLovelace ?? review.estimatedFeeLovelace;
+      review.requiredSigners = resp.requiredSigners;
       review.collateralRef = resp.collateralRef ?? review.collateralRef;
+      review.pendingVaultManifest = resp.pendingVaultManifest;
+      review.pendingSettingsManifest = resp.pendingSettingsManifest;
       review.evaluation = resp.evaluation ?? {
         kind: "PLUTUS_V3_REAL",
         passed: true,
         message: "Plutus V3 transaction built and evaluated.",
       };
     } else {
-      review.reviewState = (resp.reviewState as TransactionReviewPayload["reviewState"]) || "EVALUATION_FAILED";
+      review.reviewState =
+        (resp.reviewState as TransactionReviewPayload["reviewState"]) || "EVALUATION_FAILED";
       review.rejectionReason = resp.error ?? "Preflight evaluation failed.";
       review.evaluation = {
         kind: resp.category === "VALIDATOR_PHASE2" ? "PLUTUS_V3_REAL" : "OFFCHAIN_PREFLIGHT",
@@ -453,13 +498,13 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         <div>
           <h2 className="section-title">Treasury Operations &amp; Vault Lifecycle</h2>
           <p className="section-desc">
-            Construct, evaluate, review, and track Cardano Plutus V3 treasury transactions using
-            integer lovelace arithmetic.
+            Construct, Plutus-evaluate, review, sign CIP-30 witness sets, and track transactions on
+            the active vault instance.
           </p>
         </div>
-        {isPublicPreprodDemo && (
+        {isPublicProtected && (
           <span className="badge badge-info">
-            Public Preprod Demo Vault Preserved · Create Your Own Vault Supported
+            Public Preprod Demo Vault Protected Server-Side · Create or Select Custom Vault
           </span>
         )}
       </div>
@@ -527,7 +572,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             </div>
             <div className="form-group">
               <label htmlFor="spend-recipient" className="form-label">
-                Preprod Recipient Address (addr_test1...)
+                Preprod/Devnet Recipient Address (addr_test1...)
               </label>
               <input
                 id="spend-recipient"
@@ -543,7 +588,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             type="button"
             className="btn btn-primary"
             disabled={busy || isStaleOrOffline}
-            onClick={() => runPreflight("spend")}
+            onClick={() => void runPreflight("spend")}
             data-testid="spend-preflight-btn"
           >
             {busy ? "Building & Evaluating..." : "Run Preflight & Review Spend"}
@@ -576,7 +621,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             type="button"
             className="btn btn-primary"
             disabled={busy || isStaleOrOffline}
-            onClick={() => runPreflight("deposit")}
+            onClick={() => void runPreflight("deposit")}
             data-testid="deposit-preflight-btn"
           >
             {busy ? "Building & Evaluating..." : "Run Preflight & Review Deposit"}
@@ -591,7 +636,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             Requires independent <strong>Renewal Authority</strong> signature. Advances Epoch{" "}
             {demo?.authorizationEpoch ?? "1"} →{" "}
             {demo ? (BigInt(demo.authorizationEpoch) + 1n).toString() : "2"} without withdrawing
-            capital. Operator alone cannot execute this transition.
+            capital.
           </p>
           <div className="form-group" style={{ maxWidth: 420 }}>
             <label htmlFor="renew-amount" className="form-label">
@@ -611,7 +656,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             type="button"
             className="btn btn-primary"
             disabled={busy || isStaleOrOffline}
-            onClick={() => runPreflight("renew")}
+            onClick={() => void runPreflight("renew")}
             data-testid="renew-preflight-btn"
           >
             {busy ? "Building & Evaluating..." : "Run Preflight & Review Renewal"}
@@ -640,9 +685,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
                 <AlertTriangle size={15} aria-hidden="true" /> Irreversible Terminal Impact:
               </strong>{" "}
               Executing <code>Recover</code> delivers vault capital to the immutable fixed recovery
-              destination and permanently burns the State NFT (quantity <code>-1</code>). The same
-              vault instance cannot be re-minted. Public Preprod Demo Vault is protected from
-              accidental recovery; destructive testing runs on isolated local Devnet vaults.
+              destination and permanently burns the State NFT (quantity <code>-1</code>).
             </div>
           </div>
 
@@ -652,20 +695,13 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
               <div className="kv-val mono">
                 {demo ? `${formatLovelaceToAda(demo.capitalLovelace, 6)} tADA` : "—"}
               </div>
-
               <div className="kv-key">Required Authority</div>
               <div className="kv-val mono">
                 RECOVERY_AUTHORITY ({demo?.roles.recoveryAuthorityKeyHash ?? "—"})
               </div>
-
               <div className="kv-key">Fixed Recovery Destination (Immutable)</div>
               <div className="kv-val mono" data-testid="fixed-recovery-dest">
                 {demo?.roles.recoveryDestinationAddress ?? "—"}
-              </div>
-
-              <div className="kv-key">State NFT Status</div>
-              <div className="kv-val">
-                Active (will be burned <code>-1</code> upon terminal confirmation)
               </div>
             </div>
           </div>
@@ -695,7 +731,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             type="button"
             className="btn btn-danger"
             disabled={busy || isStaleOrOffline}
-            onClick={() => runPreflight("recover")}
+            onClick={() => void runPreflight("recover")}
             data-testid="recover-preflight-btn"
           >
             {busy ? "Evaluating Terminal Recovery..." : "Review Terminal Recovery"}
@@ -712,8 +748,8 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
                 Create New Protected Vault Instance
               </h3>
               <p className="section-desc">
-                Deploy your own independent AI Financial Firewall vault on Preprod or local Devnet
-                using your own wallet, tADA, and three independent authorities.
+                Deploy your own independent AI Financial Firewall vault; once confirmed, its public
+                manifest is added to the Instance Selector for full lifecycle management.
               </p>
             </div>
             <span className="badge badge-info">One-Shot State NFT Policy</span>
@@ -790,35 +826,55 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             </div>
           </div>
 
-          <div className="form-group">
-            <label htmlFor="cv-dest" className="form-label">
-              Immutable Fixed Recovery Destination (Preprod addr_test1...)
-            </label>
-            <input
-              id="cv-dest"
-              type="text"
-              className="form-input mono"
-              value={newRecoveryDest}
-              onChange={(e) => setNewRecoveryDest(e.target.value)}
-              data-testid="cv-dest-input"
-            />
+          <div className="grid-2">
+            <div className="form-group">
+              <label htmlFor="cv-dest" className="form-label">
+                Immutable Fixed Recovery Destination (addr_test1...)
+              </label>
+              <input
+                id="cv-dest"
+                type="text"
+                className="form-input mono"
+                value={newRecoveryDest}
+                onChange={(e) => setNewRecoveryDest(e.target.value)}
+                data-testid="cv-dest-input"
+              />
+            </div>
+            <div className="form-group">
+              <label htmlFor="cv-settings" className="form-label">
+                ContractsLibrary Settings Binding
+              </label>
+              <select
+                id="cv-settings"
+                className="form-select mono"
+                value={selectedSettingsPolicy}
+                onChange={(e) => setSelectedSettingsPolicy(e.target.value)}
+                data-testid="cv-settings-select"
+              >
+                {availableSettings.map((s) => (
+                  <option key={s.policyId} value={s.policyId}>
+                    {s.policyId.slice(0, 14)}... (auth {s.authKeyHash.slice(0, 10)}...)
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="banner banner-info">
             <div style={{ fontSize: "0.84rem" }}>
-              <strong>Provisioning Prerequisites:</strong> Creating a new vault requires (1) a
-              connected Preprod/Devnet wallet matching the Renewal Authority key hash, (2) a
-              dedicated pure-ADA collateral UTxO (&gt;= 5 tADA, recommended 10 tADA), and (3) a
-              separate operational UTxO covering initial capital + network fee (~0.40 tADA).
-              Applicable Settings Policy: <span className="mono">{settings?.policyId ?? "—"}</span>.
+              <strong>Settings Ownership Notice:</strong> For full operational independence, launch
+              your own Settings instance under <strong>Policies → Launch Own Settings</strong> first
+              and bind it here. Linking to shared/third-party Settings means that Settings Authority
+              can pause ordinary <code>Spend</code> (while your independent <code>Recovery</code>{" "}
+              remains unaffected).
             </div>
           </div>
 
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy || isStaleOrOffline}
-            onClick={() => runPreflight("create")}
+            disabled={busy}
+            onClick={() => void runPreflight("create")}
             data-testid="cv-preflight-btn"
           >
             {busy ? "Building & Evaluating Create Vault..." : "Build & Review Create Vault"}
@@ -826,7 +882,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         </section>
       )}
 
-      {/* RUN007-F07 — Transaction Lifecycle Tracker */}
+      {/* RUN007-F07 / QA007-06 — Differentiated Transaction Lifecycle Monitor */}
       <section className="card" data-testid="lifecycle-tracker">
         <div className="section-header" style={{ marginBottom: 12 }}>
           <div>
@@ -835,8 +891,8 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
               Transaction Lifecycle Monitor
             </h3>
             <p className="section-desc">
-              Tracks Draft → Preflight → Awaiting Signature → Signed → Submitted → Confirmed /
-              Rejected / Confirmation Unknown with anti-double-submit locks.
+              Distinguishes Signing Rejected, Signing Failed, Submission Rejected, Submission
+              Unknown (retry locked), Submitted, and Confirmed.
             </p>
           </div>
           <span className="badge badge-neutral">{lifecycleHistory.length} session event(s)</span>
@@ -871,9 +927,11 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
                         className={`badge ${
                           rec.stage === "Confirmed"
                             ? "badge-safe"
-                            : rec.stage === "Rejected" || rec.stage === "Expired"
+                            : rec.stage.includes("Rejected") ||
+                                rec.stage === "Signing Failed" ||
+                                rec.stage === "Expired"
                               ? "badge-danger"
-                              : rec.stage === "Confirmation Unknown"
+                              : rec.stage.includes("Unknown")
                                 ? "badge-warn"
                                 : "badge-info"
                         }`}
@@ -897,11 +955,12 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
                     <td>{rec.detail}</td>
                     <td className="mono">{rec.updatedAtUtc.slice(11, 19)}Z</td>
                     <td>
-                      {rec.stage === "Confirmation Unknown" && rec.txHash ? (
+                      {rec.stage.includes("Unknown") && rec.txHash ? (
                         <button
                           type="button"
                           className="btn btn-sm"
                           onClick={() => onReconcileRecord(rec)}
+                          data-testid="reconcile-tx-btn"
                         >
                           Reconcile TXID
                         </button>

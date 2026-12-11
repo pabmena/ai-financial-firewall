@@ -3,9 +3,12 @@ import type {
   LiveVaultData,
   ManifestsAuditPayload,
   NetworkStatusData,
+  PublicSettingsManifest,
+  PublicVaultManifest,
+  WalletReconcileResult,
 } from "../domain/types";
 
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TIMEOUT_MS = 20_000;
 
 async function fetchJsonWithTimeout<T>(url: string, init?: RequestInit): Promise<T> {
   const controller = new AbortController();
@@ -44,6 +47,16 @@ export async function fetchLiveVaults(): Promise<LiveVaultData> {
   return fetchJsonWithTimeout<LiveVaultData>("/api/vaults/live");
 }
 
+export async function inspectCustomVault(
+  vaultManifest: PublicVaultManifest,
+  settingsManifest?: PublicSettingsManifest,
+): Promise<LiveVaultData> {
+  return fetchJsonWithTimeout<LiveVaultData>("/api/vaults/inspect", {
+    method: "POST",
+    body: JSON.stringify({ vaultManifest, settingsManifest }),
+  });
+}
+
 export async function fetchManifestsAndAudit(): Promise<ManifestsAuditPayload> {
   return fetchJsonWithTimeout<ManifestsAuditPayload>("/api/manifests");
 }
@@ -53,11 +66,34 @@ export async function checkWalletCollateral(address: string): Promise<Collateral
   return fetchJsonWithTimeout<CollateralCheckResult>(`/api/collateral/check?address=${encoded}`);
 }
 
+export async function reconcileWalletUtxos(payload: {
+  addresses: string[];
+  walletUtxoCborHexes?: string[];
+  walletUtxoRefs?: string[];
+}): Promise<WalletReconcileResult> {
+  return fetchJsonWithTimeout<WalletReconcileResult>("/api/wallet/reconcile", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export interface PreflightRequest {
-  operation: "spend" | "deposit" | "renew_budget" | "recover" | "create_vault" | "settings_propose";
+  operation:
+    | "spend"
+    | "deposit"
+    | "renew_budget"
+    | "recover"
+    | "create_vault"
+    | "settings_launch"
+    | "settings_propose"
+    | "settings_apply";
   payerAddress: string;
+  payerAddresses?: string[];
   expectedVaultUtxoRef?: string | null;
+  walletUtxoCborHexes?: string[];
   walletReportedUtxoRefs?: string[];
+  vaultManifest?: PublicVaultManifest;
+  settingsManifest?: PublicSettingsManifest;
   amountLovelace?: string;
   recipientAddress?: string;
   newBudgetLovelace?: string;
@@ -68,18 +104,27 @@ export interface PreflightRequest {
   recoveryAuthorityKeyHash?: string;
   recoveryDestination?: string;
   paused?: boolean;
+  applyDelayMs?: number;
 }
 
 export interface PreflightApiResponse {
   ok: boolean;
+  preflightId?: string;
   reviewState: string;
   category?: string;
+  code?: string;
   error?: string;
   txHash?: string;
   unsignedTxCbor?: string;
+  estimatedFeeLovelace?: string;
+  requiredSigners?: string[];
   collateralRef?: string;
   vaultUtxoRef?: string;
   fixedRecoveryDestination?: string;
+  pendingVaultManifest?: PublicVaultManifest;
+  pendingSettingsManifest?: PublicSettingsManifest;
+  applyAfter?: number;
+  settingsOwnershipModel?: "OWN_SETTINGS" | "SHARED_SETTINGS";
   evaluation?: {
     kind: "PLUTUS_V3_REAL" | "OFFCHAIN_PREFLIGHT";
     passed: boolean;
@@ -100,7 +145,7 @@ export interface PreflightApiResponse {
 
 export async function requestTxPreflight(payload: PreflightRequest): Promise<PreflightApiResponse> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25_000);
+  const timer = setTimeout(() => controller.abort(), 30_000);
   try {
     const resp = await fetch("/api/tx/preflight", {
       method: "POST",
@@ -114,16 +159,54 @@ export async function requestTxPreflight(payload: PreflightRequest): Promise<Pre
   }
 }
 
-export async function submitSignedTx(
-  signedTxCbor: string,
-  expectedTxHash?: string,
-): Promise<{ ok: boolean; txHash?: string; explorerUrl?: string | null; error?: string }> {
-  const resp = await fetch("/api/tx/submit", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({ signedTxCbor, expectedTxHash }),
-  });
-  return (await resp.json()) as { ok: boolean; txHash?: string; explorerUrl?: string | null; error?: string };
+export interface SubmitApiResponse {
+  ok: boolean;
+  txHash?: string;
+  verifiedTxHash?: string;
+  bodyHashVerifiedBeforeSubmit?: boolean;
+  vkeyWitnessCount?: number;
+  explorerUrl?: string | null;
+  ambiguousSubmission?: boolean;
+  pendingVaultManifest?: PublicVaultManifest | null;
+  pendingSettingsManifest?: PublicSettingsManifest | null;
+  code?: string;
+  error?: string;
+}
+
+/**
+ * Submit a CIP-30 witness set CBOR (returned by `api.signTx(unsignedTxCbor, true)`)
+ * bound to its short-lived server `preflightId` (QA007-01 & QA007-02).
+ */
+export async function submitWitnessSet(params: {
+  preflightId: string;
+  witnessSetCbor: string;
+}): Promise<SubmitApiResponse> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
+  try {
+    const resp = await fetch("/api/tx/submit", {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(params),
+    });
+    return (await resp.json()) as SubmitApiResponse;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      return {
+        ok: false,
+        ambiguousSubmission: true,
+        error: "Submission request timed out. Transaction may have been accepted by the node; reconcile TXID before retrying.",
+      };
+    }
+    return {
+      ok: false,
+      ambiguousSubmission: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function queryTxStatus(txHash: string): Promise<{
