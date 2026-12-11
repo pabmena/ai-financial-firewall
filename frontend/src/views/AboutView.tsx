@@ -23,9 +23,10 @@ export const AboutView: React.FC = () => {
           </h3>
           <p style={{ marginTop: 0, color: "var(--text-secondary)" }}>
             Organizations operating on-chain treasuries, automated payment pipelines, and emerging
-            agentic AI workflows face catastrophic single-point-of-failure exposure: when an
-            operational hot key, backend script, or AI agent is compromised, traditional wallets
-            expose 100% of treasury liquidity in a single transaction.
+            agentic AI workflows face concentrated single-point-of-failure exposure when spending
+            relies on an unrestricted hot key: if that operational key, backend script, or AI agent
+            is compromised, a single-key wallet without on-chain epoch spend caps can expose the
+            entire balance controlled by that key in a single unauthorized transaction.
           </p>
           <p style={{ marginBottom: 0, color: "var(--text-secondary)" }}>
             <strong>AI Financial Firewall (C11 V4)</strong> shifts treasury risk containment from
@@ -172,9 +173,10 @@ export const AboutView: React.FC = () => {
               <code>Settings</code> pause/unpause circuit breaker.
             </li>
             <li>
-              <strong>Quality Engineering:</strong> 58 Aiken tests (46 deterministic + 12 PBT
-              properties × 1,000 iterations), 5/5 killed security mutants, 28 audited Preprod txs
-              with 0 lovelace discrepancy, and Playwright visual/WCAG 2.2 AA certification.
+              <strong>Quality Engineering:</strong> 65 Aiken tests (53 unit + 12 property; 1,253
+              standard checks and 12,000 historical RUN009 generative iterations), 5/5 killed
+              security mutants, 28 audited Preprod txs with 0 lovelace discrepancy, and Playwright
+              visual/WCAG 2.2 AA certification.
             </li>
           </ul>
         </article>

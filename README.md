@@ -15,6 +15,8 @@
 - **Public Repository:** `https://github.com/pabmena/ai-financial-firewall` (`master`)
 - **Mandatory First Commit (`cardano-init`):** `5113cf7cf8dbda8f0d95b4430e858b47020b8806`
 - **Certified Blueprint SHA-256 (`blueprint/plutus.json`):** `ad263eeba6555bcc3d782627539f30a81d6d40a6e69c32c4fa6a2cb07427ebe3`
+- **Competition Pitch Deck (13 Slides, English):** [`pitch/AI_Financial_Firewall_Pitch.pdf`](pitch/AI_Financial_Firewall_Pitch.pdf)
+- **Public Verification & Release Evidence:** [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md)
 
 > **Honest Scope & Status Notice:** This project is a **Cardano Preprod & local Yaci DevKit hackathon MVP**. All automated, adversarial, fuzzing, and Preprod verification results validate protocol invariants and application controls against our defined test suites; they do **not** constitute an independent third-party security audit, absolute security, commercial custody, or Cardano Mainnet certification. Mainnet is strictly blocked across all layers.
 
@@ -22,7 +24,7 @@
 
 ## 2. Problem Statement
 
-On-chain treasuries (DAOs, DeFi protocols, fintech operations, and emerging agentic AI payment workflows) suffer from a severe single-point-of-failure exposure: if an operational hot key, backend automation pipeline, or AI agent with spending access is compromised, standard wallets expose **100% of treasury capital** in a single unauthorized transaction. Off-chain spend limits inside web backends or LLM guardrails can be bypassed whenever the API, frontend, or AI model is compromised.
+On-chain treasuries (DAOs, DeFi protocols, fintech operations, and emerging agentic AI payment workflows) face concentrated single-point-of-failure exposure when operational spending relies on an unrestricted hot key: if that operational key, backend automation pipeline, or AI agent with spending access is compromised, a single-key operational wallet without on-chain epoch spend caps can expose the entire balance controlled by that key in a single unauthorized transaction. Off-chain spend limits inside web backends or LLM guardrails can be bypassed whenever the API, frontend, or AI model is compromised.
 
 ---
 
@@ -80,7 +82,7 @@ Full formal specifications live in [`spec/financial-invariants.md`](spec/financi
 - **Non-Regenerating Deposits (`INV04`):** `Deposit` increases vault capital strictly without increasing `remaining_budget`, preventing deposit-cycling attacks.
 - **Monotonic Authorization Epoch (`INV05`):** Only `Renewal Authority` can execute `RenewBudget`, incrementing `epoch` by `+1` and setting a fresh authorized epoch MAOB.
 - **Immutable Authorities & Fixed Recovery Destination (`INV06` / `INV07`):** Ordinary transitions cannot alter authority key hashes or the fixed recovery destination embedded in `VaultDatum`.
-- **Authenticated Circuit Breaker (`INV08`):** Ordinary `Spend` references the authenticated `ContractsLibrary` `Settings` UTxO and fails whenever `pause_protocol = true`.
+- **Authenticated Circuit Breaker (`INV08`):** Ordinary `Spend` references the authenticated `ContractsLibrary` `Settings` UTxO and fails whenever `pause_protocol = true`. Pause state transitions follow `ContractsLibrary`'s two-step on-chain `Propose + Apply` protocol enforcing the configured contractual `applyDelayMs` timelock (`0 ms` on our Preprod test deployment for verification; configurable to non-zero timelocks on new instances).
 - **Independent Emergency Recovery (`INV09`):** `Recovery Authority` can execute terminal `Recover` to the fixed destination **even when `MAOB = 0` AND `Settings.paused = true`**, independent of AI availability.
 - **Advisory AI Non-Authority (`INV10`):** AI Risk Sentinel is strictly read-only and has zero signing, submission, budget, or override capability.
 
@@ -91,7 +93,7 @@ Full formal specifications live in [`spec/financial-invariants.md`](spec/financi
 | **Operator** | Ordinary `Spend` within remaining epoch MAOB while `Settings.paused = false` | Exceed MAOB, self-renew budget, modify roles/destination, bypass pause, execute recovery |
 | **Renewal Authority** | `RenewBudget` (increments epoch `+1`, sets new epoch MAOB) | Ordinary spend, alter roles/destination, pause protocol, execute recovery |
 | **Recovery Authority** | Terminal `Recover` (burns State NFT, sweeps vault capital exclusively to fixed recovery destination, even if `MAOB = 0` and `paused = true`) | Redirect recovery destination, alter MAOB, unpause Settings |
-| **Settings Authority** | `ContractsLibrary` `Settings` propose & apply `pause_protocol` toggle | Spend vault capital, renew MAOB, redirect recovery |
+| **Settings Authority** | `ContractsLibrary` `Settings` two-step `Propose + Apply` `pause_protocol` toggle (subject to configured `applyDelayMs` timelock) | Spend vault capital, renew MAOB, redirect recovery |
 
 ---
 
@@ -224,16 +226,19 @@ cd off-chain && npx tsx scripts/verify-preprod-manifests.ts
 
 ```bash
 just build           # Compile Aiken Plutus V3 blueprint + MeshJS off-chain library
-just test            # Full regression: Aiken (58 tests incl. 12 PBT) + MeshJS unit + Yaci DevKit E2E
+just test            # Full regression: Aiken (65 tests: 53 unit + 12 property, 1,253 checks) + MeshJS & Yaci DevKit E2E (26)
 just frontend-build  # Strict TypeScript check + Vite production build
 just frontend-test   # Frontend Vitest suite (57 unit, concurrency, provenance, grounding & reconciliation tests)
-just frontend-e2e    # Playwright browser E2E, visual verification & WCAG 2.2 AA axe-core audit
+just frontend-e2e    # Playwright browser E2E, visual verification & WCAG 2.2 AA axe-core audit (5 tests)
 just frontend        # Launch local BFF (:4310) + Enterprise Treasury Console (:5173)
 just clean           # Remove regenerable build artifacts
 ```
 
 ### Summary of Internal QA & Adversarial Verification
-- **On-Chain Aiken Suite (`on-chain/`):** 58 passing tests (46 deterministic validator/adversarial unit tests + 12 property-based tests executed at 1,000 iterations/property = 12,000 generative iterations in our internal RUN009 audit; 5/5 targeted security mutants killed in isolated copies without altering certified validators).
+See [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) for the complete public evidence ledger (overlapping suites are reported separately and never summed as unique cases):
+
+- **On-Chain Aiken Suite (`on-chain/`):** **65 passing tests** (`53` deterministic unit tests [46 `financial_firewall` + 7 scaffold] + `12` property-based tests), executing **`1,253` checks** in standard regression. In our deep adversarial RUN009 cycle (preserved by identical blueprint SHA-256), the 12 property tests ran at 1,000 iterations each (`12,000` generative checks, seed `202609001`, 0 counterexamples) and **5/5 targeted security mutants** were killed in isolated copies without modifying certified validators.
+- **Off-Chain & Devnet Integration (`just test`):** **26 passing tests** across 7 files including full local Yaci DevKit E2E lifecycle (`firewall.integration.test.ts` and `contract.integration.test.ts`).
 - **Preprod Financial Reconciliation:** 28 live Preprod transactions across Certification Vault, Settings, and Demo Vault reconciled to **0 lovelace discrepancy** (`9,991.751368 tADA` accounted capital + `8.248632 tADA` cumulative historical network fees).
 - **Transaction Integrity & Concurrency:** Strict CIP-30 witness-set assembly, 28-byte required-signer verification, atomic single-instance lock store tested under 20 parallel submissions × 5 rounds (`<= 1` submission allowed per round), and conservative provider-ambiguity reconciliation (`HTTP 429`/`503`/timeout/`IN_FLIGHT` never falsely marked `REJECTED`).
 - **AI Security & Grounding:** Decoupled async Layer B execution, semantic field-to-amount grounding guard (rejecting swapped amounts, projected-as-current claims, and preflight-as-executed errors), malicious memo-echo suppression (`AI_UNTRUSTED_OUTPUT`), and prompt-injection tests across direct/indirect/multilingual payloads.
@@ -276,7 +281,7 @@ Cardano ecosystem readiness assessments — including the **AlphaGrowth Cardano 
 ## 13. Known Limitations & Residual Risks
 
 1. **Testnet MVP Only:** Not independently audited by a third-party security firm and not certified for Cardano Mainnet.
-2. **Manual Real Chrome Lace Extension Test (`FC029`):** Interactive rejection inside a live Chrome Lace popup requires a human wallet operator and remains explicitly tracked as `NOT RUN` (automated CIP-30 witness/reconciliation flows are verified via controlled test doubles and Devnet).
+2. **Manual Real Chrome Lace Extension Test (`FC029`) & Stale UTxO Observation:** Interactive rejection inside a live Chrome Lace popup requires a human wallet operator and remains explicitly tracked as `NOT RUN` (automated CIP-30 witness/reconciliation flows are verified via controlled test doubles and Devnet; the public Demo Vault is never targeted for signing). During Preprod testing (`RUN006-OBS-LACE-001`), our UTxO reconciler blocked stale already-spent UTxOs reported by Lace CIP-30; another Cardano DevX Hackathon 2026 participant independently documented a similar observation of previously consumed UTxOs reported by Lace CIP-30 during consecutive Preprod operations ([`annatchijova/rift` `spec/rift.md#L398-L409`](https://github.com/annatchijova/rift/blob/master/spec/rift.md#L398-L409)), noted strictly as factual external corroboration without asserting identical root cause.
 3. **Single-Instance Local BFF Lock Store:** `PreflightSessionStore` provides atomic zero-`await` locking within a single local Node.js process; horizontal multi-instance deployments would require an external transactional lock store, while Cardano's eUTxO model provides final ledger linearity.
 4. **Session-Scoped Behavioral Telemetry:** Vault risk history is stored in bounded process memory per BFF session (reset on restart) and is explicitly labeled as session-observed telemetry rather than a complete historical chain archive.
 5. **LLM Non-Immunity:** Small open-weights models (`Qwen2.5-1.5B`) remain susceptible to novel prompt injections or semantic phrasing errors; security relies on deterministic Layer A + strict grounding suppression + **Cardano Plutus V3 enforcement**, never on LLM immunity.
@@ -317,6 +322,8 @@ ai-financial-firewall/
 ├── frontend/                   # Enterprise Treasury Console (React + Vite + hardened BFF + AI Risk Sentinel)
 ├── devnet/                     # Local Yaci DevKit configuration & E2E integration tests
 ├── deployments/preprod/        # Public machine-verifiable Cardano Preprod manifests
+├── docs/RELEASE_EVIDENCE.md    # Sanitized public verification & audit evidence for jurors
+├── pitch/                      # Competition pitch deck PDF (13 slides, English)
 ├── blueprint/                  # Regenerable CIP-57 Plutus blueprint (plutus.json)
 ├── spec/                       # Architecture, financial invariants (INV01-INV10), threat model, ADRs
 └── README.md
