@@ -7,98 +7,59 @@ import dotenv from "dotenv";
 import express from "express";
 
 import {
+  assembleSignedTxFromWitnessSet,
   assessCollateralSafety,
   classifyError,
   createFirewallProvider,
+  decodeCip30UtxoCbor,
   DEFAULT_STATE_TOKEN_NAME_HEX,
   FinancialFirewallContract,
   FirewallVaultService,
+  getChainTimeMs,
+  inspectTransactionCbor,
+  launchSettings,
   manifestToFirewallConfig,
   ProtocolSettings,
   safeJsonStringify,
   sanitizeErrorMessage,
+  settingsRefFor,
+  TxIntegrityError,
   validateNetworkGate,
   verifyDeploymentManifest,
   verifyPreprodNetwork,
   verifySettingsManifestDerivation,
+  verifySignedTxBeforeSubmission,
   type FirewallConfig,
   type FirewallProvider,
   type SettingsManifest,
   type VaultDeploymentManifest,
 } from "ai-financial-firewall-off-chain";
 
+import { resolveNetwork } from "ai-financial-firewall-off-chain/node";
+import { PreflightSessionStore } from "./preflight-store.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIR = path.resolve(__dirname, "..");
 const REPO_DIR = path.resolve(FRONTEND_DIR, "..");
 
-// Load server-side env strictly (never exposed to browser bundle).
 dotenv.config({ path: path.join(FRONTEND_DIR, ".env") });
 dotenv.config({ path: path.join(REPO_DIR, "off-chain", ".env") });
 
-// Optional local custody token fallback (strictly server-side, never logged).
 const CUSTODY_KOIOS_ENV = "/home/pabme/.devex-run006-custody/koios.env";
 if (!process.env.KOIOS_API_TOKEN && fs.existsSync(CUSTODY_KOIOS_ENV)) {
   dotenv.config({ path: CUSTODY_KOIOS_ENV });
 }
 
 const PORT = Number(process.env.BFF_PORT ?? 4310);
-const RAW_NETWORK = (process.env.CARDANO_NETWORK ?? "preprod").trim().toLowerCase();
-const RAW_PROVIDER = (process.env.CARDANO_PROVIDER ?? "koios").trim().toLowerCase();
-
-// Enforce strict network gate at server startup (Mainnet & Preview rejected).
-const ACTIVE_NETWORK = validateNetworkGate(RAW_NETWORK, { allowDevnet: true });
-
-function buildServerProvider(): {
-  provider: FirewallProvider;
-  kind: "koios" | "blockfrost" | "yaci";
-  tokenConfigured: boolean;
-} {
-  if (ACTIVE_NETWORK === "devnet" || RAW_PROVIDER === "yaci") {
-    const url = process.env.YACI_URL ?? "http://127.0.0.1:8080/api/v1";
-    const adminUrl = process.env.YACI_ADMIN_URL ?? "http://127.0.0.1:10000";
-    return {
-      provider: createFirewallProvider({ kind: "yaci", network: "devnet", url, adminUrl }),
-      kind: "yaci",
-      tokenConfigured: true,
-    };
-  }
-
-  if (RAW_PROVIDER === "blockfrost") {
-    const projectId = (process.env.BLOCKFROST_PROJECT_ID ?? "").trim();
-    return {
-      provider: createFirewallProvider({
-        kind: "blockfrost",
-        network: "preprod",
-        projectId,
-      }),
-      kind: "blockfrost",
-      tokenConfigured: Boolean(projectId),
-    };
-  }
-
-  const token = (process.env.KOIOS_API_TOKEN ?? "").trim();
-  return {
-    provider: createFirewallProvider({
-      kind: "koios",
-      network: "preprod",
-      token,
-      requireAuth: false,
-    }),
-    kind: "koios",
-    tokenConfigured: Boolean(token),
-  };
-}
-
-const { provider, kind: PROVIDER_KIND, tokenConfigured } = buildServerProvider();
 
 function loadJsonFile<T>(relPath: string): T {
   const full = path.join(REPO_DIR, relPath);
   return JSON.parse(fs.readFileSync(full, "utf8")) as T;
 }
 
-const SETTINGS_MANIFEST = loadJsonFile<SettingsManifest>("deployments/preprod/settings.json");
-const CERT_MANIFEST = loadJsonFile<VaultDeploymentManifest>("deployments/preprod/certification-vault.json");
-const DEMO_MANIFEST = loadJsonFile<VaultDeploymentManifest>("deployments/preprod/demo-vault.json");
+export const SETTINGS_MANIFEST = loadJsonFile<SettingsManifest>("deployments/preprod/settings.json");
+export const CERT_MANIFEST = loadJsonFile<VaultDeploymentManifest>("deployments/preprod/certification-vault.json");
+export const DEMO_MANIFEST = loadJsonFile<VaultDeploymentManifest>("deployments/preprod/demo-vault.json");
 
 const HISTORICAL_CERTIFICATION_JOURNEY = [
   { step: 1, operation: "Initialize", epoch: 1, deltaAda: "+1,000", capitalAfterAda: "1,000", maobAfterAda: "100", status: "CONFIRMED", txHash: CERT_MANIFEST.representativeTxs.initialize },
@@ -115,29 +76,6 @@ const HISTORICAL_CERTIFICATION_JOURNEY = [
   { step: 12, operation: "Spend 60 tADA (Exhaust E2)", epoch: 2, deltaAda: "-60", capitalAfterAda: "870", maobAfterAda: "0", status: "CONFIRMED", txHash: CERT_MANIFEST.representativeTxs.spend6_60 },
   { step: 13, operation: "Recover 870 tADA + Burn NFT (MAOB=0 & Paused)", epoch: 2, deltaAda: "-870", capitalAfterAda: "0", maobAfterAda: "CLOSED", status: "CONFIRMED", txHash: CERT_MANIFEST.representativeTxs.recover_terminal_870 },
 ];
-
-// Cache last verified live snapshot strictly to report stale fallback if provider fails.
-let lastLiveVaultPayload: Record<string, unknown> | null = null;
-
-// Simple in-memory rate limiter (180 requests / minute per IP).
-const rateHits = new Map<string, { count: number; resetAt: number }>();
-function rateLimit(req: express.Request, res: express.Response, next: express.NextFunction) {
-  const ip = req.ip ?? "127.0.0.1";
-  const now = Date.now();
-  const entry = rateHits.get(ip);
-  if (!entry || entry.resetAt < now) {
-    rateHits.set(ip, { count: 1, resetAt: now + 60_000 });
-    return next();
-  }
-  entry.count += 1;
-  if (entry.count > 180) {
-    return res.status(429).json({
-      error: "Rate limit exceeded on local BFF",
-      category: "PROVIDER_ERROR",
-    });
-  }
-  return next();
-}
 
 const TESTNET_ADDR_RE = /^addr_test1[0-9a-z]{20,120}$/;
 const HEX64_RE = /^[0-9a-f]{64}$/i;
@@ -172,11 +110,6 @@ function validatePositiveLovelace(raw: unknown, label: string): bigint {
   return val;
 }
 
-/**
- * Read-only TxWallet adapter used ONLY to build and Plutus-evaluate unsigned
- * transactions server-side using the user's public Bech32 address & UTxOs.
- * Never holds private keys or signs transactions.
- */
 type ServerTxWallet = Parameters<FinancialFirewallContract["buildSpend"]>[0]["payerWallet"];
 type ServerUtxo = Parameters<typeof assessCollateralSafety>[0][number];
 
@@ -185,24 +118,168 @@ function createReadOnlyPayerWallet(params: {
   utxos: ServerUtxo[];
   collateralUtxo: ServerUtxo;
 }): ServerTxWallet {
+  // Pure MeshFormatWallet: operational UTxOs first (so seed selection never picks
+  // the dedicated collateral UTxO), plus the verified pure-ADA collateral UTxO
+  // available for MeshJS v2 automatic Plutus V3 collateral selection.
   return {
+    getNetworkId: async () => 0,
     getChangeAddress: async () => params.changeAddress,
-    getUtxos: async () => params.utxos,
-    getCollateral: async () => [params.collateralUtxo],
-    signTx: async () => {
-      throw new Error("Server BFF never signs transactions. Signing must occur in browser CIP-30 wallet.");
-    },
+    getUtxos: async () => [...params.utxos, params.collateralUtxo],
   } as unknown as ServerTxWallet;
 }
 
-export function createApp() {
+type ServerNetworkInput = ConstructorParameters<typeof FinancialFirewallContract>[0]["network"];
+
+function buildDefaultServerProvider(): {
+  provider: FirewallProvider;
+  activeNetwork: "preprod" | "devnet";
+  kind: "koios" | "blockfrost" | "yaci";
+  tokenConfigured: boolean;
+} {
+  const rawNetwork = (process.env.CARDANO_NETWORK ?? "preprod").trim().toLowerCase();
+  const rawProvider = (process.env.CARDANO_PROVIDER ?? "koios").trim().toLowerCase();
+  const activeNetwork = validateNetworkGate(rawNetwork, { allowDevnet: true });
+
+  if (activeNetwork === "devnet" || rawProvider === "yaci") {
+    const url = process.env.YACI_URL ?? "http://127.0.0.1:8080/api/v1";
+    const adminUrl = process.env.YACI_ADMIN_URL ?? "http://127.0.0.1:10000";
+    return {
+      provider: createFirewallProvider({ kind: "yaci", network: "devnet", url, adminUrl }),
+      activeNetwork: "devnet",
+      kind: "yaci",
+      tokenConfigured: true,
+    };
+  }
+
+  if (rawProvider === "blockfrost") {
+    const projectId = (process.env.BLOCKFROST_PROJECT_ID ?? "").trim();
+    return {
+      provider: createFirewallProvider({ kind: "blockfrost", network: "preprod", projectId }),
+      activeNetwork: "preprod",
+      kind: "blockfrost",
+      tokenConfigured: Boolean(projectId),
+    };
+  }
+
+  const token = (process.env.KOIOS_API_TOKEN ?? "").trim();
+  return {
+    provider: createFirewallProvider({ kind: "koios", network: "preprod", token, requireAuth: false }),
+    activeNetwork: "preprod",
+    kind: "koios",
+    tokenConfigured: Boolean(token),
+  };
+}
+
+export interface CreateAppOptions {
+  providerOverride?: FirewallProvider;
+  networkOverride?: "preprod" | "devnet";
+  providerKindOverride?: "koios" | "blockfrost" | "yaci";
+  tokenConfiguredOverride?: boolean;
+  preflightTtlMs?: number;
+  customNetworkInput?: ServerNetworkInput;
+}
+
+/**
+ * Unconditional server-side guard protecting the certified public Preprod
+ * Demo Vault and public Settings instance from mutation (QA007-02 / FC010).
+ * Never trusts client-supplied flags.
+ */
+function assertNotProtectedPublicPreprodTarget(params: {
+  activeNetwork: "preprod" | "devnet";
+  operation: string;
+  vaultAddress?: string | null;
+  vaultPolicyId?: string | null;
+  settingsAddress?: string | null;
+  settingsPolicyId?: string | null;
+}): void {
+  if (params.activeNetwork !== "preprod") return;
+
+  const isPublicVault =
+    params.vaultAddress === DEMO_MANIFEST.vaultAddress ||
+    params.vaultPolicyId === DEMO_MANIFEST.policyId ||
+    params.vaultAddress === CERT_MANIFEST.vaultAddress ||
+    params.vaultPolicyId === CERT_MANIFEST.policyId;
+
+  if (isPublicVault && ["spend", "deposit", "renew_budget", "recover"].includes(params.operation)) {
+    throw new TxIntegrityError(
+      "PUBLIC_INSTANCE_PROTECTED",
+      "Server policy violation: Public Preprod Demo Vault is strictly read-only. Create your own Preprod vault or use local Yaci Devnet to execute mutations.",
+    );
+  }
+
+  const isPublicSettings =
+    params.settingsAddress === SETTINGS_MANIFEST.scriptAddress ||
+    params.settingsPolicyId === SETTINGS_MANIFEST.policyId;
+
+  if (isPublicSettings && ["settings_propose", "settings_apply"].includes(params.operation)) {
+    throw new TxIntegrityError(
+      "PUBLIC_SETTINGS_PROTECTED",
+      "Server policy violation: Public Preprod ContractsLibrary Settings is strictly read-only. Launch your own Settings instance or use local Yaci Devnet.",
+    );
+  }
+}
+
+export function createApp(options: CreateAppOptions = {}) {
+  const defaults = options.providerOverride
+    ? {
+        provider: options.providerOverride,
+        activeNetwork: options.networkOverride ?? "devnet",
+        kind: options.providerKindOverride ?? "yaci",
+        tokenConfigured: options.tokenConfiguredOverride ?? true,
+      }
+    : buildDefaultServerProvider();
+
+  const provider = defaults.provider;
+  const ACTIVE_NETWORK = defaults.activeNetwork;
+  const PROVIDER_KIND = defaults.kind;
+  const tokenConfigured = defaults.tokenConfigured;
+
+  const preflightStore = new PreflightSessionStore(options.preflightTtlMs);
+  let lastLiveVaultPayload: Record<string, unknown> | null = null;
+  let cachedDevnetNetwork: ServerNetworkInput | null =
+    options.customNetworkInput ?? null;
+
+  async function getMeshNetworkInput(): Promise<ServerNetworkInput> {
+    if (ACTIVE_NETWORK === "preprod") return "preprod";
+    if (cachedDevnetNetwork) return cachedDevnetNetwork;
+    cachedDevnetNetwork = await resolveNetwork(
+      {
+        network: "preprod",
+        networkId: 0,
+        provider: { kind: "yaci", url: process.env.YACI_URL ?? "http://127.0.0.1:8080/api/v1" },
+        mnemonic: [],
+      },
+      provider as unknown as Parameters<typeof resolveNetwork>[1],
+    );
+    return cachedDevnetNetwork;
+  }
+
+  const rateHits = new Map<string, { count: number; resetAt: number }>();
+  function rateLimit(req: express.Request, res: express.Response, next: express.NextFunction) {
+    const ip = req.ip ?? "127.0.0.1";
+    const now = Date.now();
+    const entry = rateHits.get(ip);
+    if (!entry || entry.resetAt < now) {
+      rateHits.set(ip, { count: 1, resetAt: now + 60_000 });
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > 300) {
+      return res.status(429).json({
+        ok: false,
+        error: "Rate limit exceeded on local BFF",
+        category: "PROVIDER_ERROR",
+      });
+    }
+    return next();
+  }
+
   const app = express();
   app.disable("x-powered-by");
   app.use(cors({ origin: [/^http:\/\/127\.0\.0\.1:\d+$/, /^http:\/\/localhost:\d+$/] }));
-  app.use(express.json({ limit: "256kb" }));
+  app.use(express.json({ limit: "512kb" }));
   app.use(rateLimit);
 
-  // Strict security headers
   app.use((_req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "DENY");
@@ -210,7 +287,7 @@ export function createApp() {
     next();
   });
 
-  // 1. Health endpoint (never echoes tokens)
+  // 1. Health endpoint
   app.get("/api/health", (_req, res) => {
     res.json({
       ok: true,
@@ -222,7 +299,7 @@ export function createApp() {
     });
   });
 
-  // 2. Network status & protocol parameters
+  // 2. Network status
   app.get("/api/network/status", async (_req, res) => {
     try {
       if (ACTIVE_NETWORK === "preprod" && (PROVIDER_KIND === "koios" || PROVIDER_KIND === "blockfrost")) {
@@ -274,76 +351,106 @@ export function createApp() {
     }
   });
 
-  // 3. Live read-only Demo Vault + Settings + Certification Vault verification
+  async function inspectVaultAndSettings(
+    vaultManifest: VaultDeploymentManifest,
+    settingsManifest: SettingsManifest,
+  ) {
+    const netInput = await getMeshNetworkInput();
+    const vaultService = new FirewallVaultService({ provider, network: netInput });
+    const config = manifestToFirewallConfig(vaultManifest);
+    const settingsRef = {
+      policyId: settingsManifest.policyId,
+      tokenName: settingsManifest.tokenNameHex,
+      address: settingsManifest.scriptAddress,
+    };
+
+    const [snap, vaultVerify] = await Promise.all([
+      vaultService.readVaultSnapshot(config, settingsRef),
+      verifyDeploymentManifest(vaultManifest, { provider, network: netInput }),
+    ]);
+    const settingsVerify = verifySettingsManifestDerivation(settingsManifest);
+
+    // For custom/devnet vaults, ignore Preprod networkMagic mismatch if running on Devnet
+    const derivedChecksOk =
+      vaultVerify.checks.derivedPolicyMatches &&
+      vaultVerify.checks.derivedAddressMatches &&
+      vaultVerify.checks.derivedAssetUnitMatches;
+
+    const capital = snap.capitalLovelace;
+    const availableMaob = snap.datum?.remainingBudget ?? 0n;
+    const ordinaryExposure = availableMaob < capital ? availableMaob : capital;
+    const capitalOutsideBudget = capital > ordinaryExposure ? capital - ordinaryExposure : 0n;
+
+    return {
+      ok: true,
+      stale: false,
+      fetchedAtUtc: new Date().toISOString(),
+      network: ACTIVE_NETWORK,
+      networkMagic: ACTIVE_NETWORK === "preprod" ? 1 : 42,
+      source:
+        ACTIVE_NETWORK === "preprod"
+          ? `Cardano Preprod (${PROVIDER_KIND.toUpperCase()} Live)`
+          : "Local Yaci DevKit (Live)",
+      isPublicDemoInstance:
+        ACTIVE_NETWORK === "preprod" && vaultManifest.policyId === DEMO_MANIFEST.policyId,
+      isPublicSettingsInstance:
+        ACTIVE_NETWORK === "preprod" && settingsManifest.policyId === SETTINGS_MANIFEST.policyId,
+      demoVault: {
+        active: snap.active,
+        status: snap.active ? "ACTIVE" : "CLOSED",
+        policyId: snap.scripts.policyId,
+        scriptHash: snap.scripts.scriptHash,
+        vaultAddress: snap.scripts.vaultAddress,
+        stateAssetUnit: snap.scripts.stateAssetUnit,
+        utxoRef: snap.utxoRef,
+        capitalLovelace: capital.toString(),
+        initialBudgetLovelace: (snap.datum?.initialBudget ?? 0n).toString(),
+        remainingBudgetLovelace: availableMaob.toString(),
+        authorizationEpoch: (snap.datum?.epoch ?? 0n).toString(),
+        stateVersion: (snap.datum?.stateVersion ?? 0n).toString(),
+        ordinaryExposureLovelace: ordinaryExposure.toString(),
+        capitalOutsideBudgetLovelace: capitalOutsideBudget.toString(),
+        roles: vaultManifest.roles,
+        manifestVerification: {
+          ...vaultVerify,
+          ok: ACTIVE_NETWORK === "devnet" ? derivedChecksOk : vaultVerify.ok,
+        },
+      },
+      settings: {
+        policyId: settingsManifest.policyId,
+        tokenNameHex: settingsManifest.tokenNameHex,
+        scriptAddress: settingsManifest.scriptAddress,
+        authKeyHash: settingsManifest.authKeyHash,
+        applyDelayMs: settingsManifest.applyDelayMs,
+        utxoRef: snap.settingsUtxoRef,
+        paused: snap.settings?.paused ?? null,
+        pending: snap.settings?.pending ?? null,
+        status:
+          snap.settings === null
+            ? "UNKNOWN"
+            : snap.settings.paused
+              ? "PAUSED"
+              : "OPERATIONAL",
+        manifestVerification:
+          ACTIVE_NETWORK === "devnet"
+            ? { ok: settingsVerify.errors.every((e) => e.includes("Preprod")), errors: [] }
+            : settingsVerify,
+      },
+    };
+  }
+
+  // 3. Default live Preprod Demo Vault + Settings + Certification Vault
   app.get("/api/vaults/live", async (_req, res) => {
     try {
-      const vaultService = new FirewallVaultService({
+      const inspected = await inspectVaultAndSettings(DEMO_MANIFEST, SETTINGS_MANIFEST);
+      const netInput = await getMeshNetworkInput();
+      const certVerify = await verifyDeploymentManifest(CERT_MANIFEST, {
         provider,
-        network: ACTIVE_NETWORK === "preprod" ? "preprod" : "preprod",
+        network: netInput,
       });
-      const demoConfig = manifestToFirewallConfig(DEMO_MANIFEST);
-      const settingsRef = {
-        policyId: SETTINGS_MANIFEST.policyId,
-        tokenName: SETTINGS_MANIFEST.tokenNameHex,
-        address: SETTINGS_MANIFEST.scriptAddress,
-      };
-
-      const [demoSnapshot, demoVerify, certVerify] = await Promise.all([
-        vaultService.readVaultSnapshot(demoConfig, settingsRef),
-        verifyDeploymentManifest(DEMO_MANIFEST, { provider, network: "preprod" }),
-        verifyDeploymentManifest(CERT_MANIFEST, { provider, network: "preprod" }),
-      ]);
-      const settingsVerify = verifySettingsManifestDerivation(SETTINGS_MANIFEST);
-
-      const capital = demoSnapshot.capitalLovelace;
-      const availableMaob = demoSnapshot.datum?.remainingBudget ?? 0n;
-      const ordinaryExposure = availableMaob < capital ? availableMaob : capital;
-      const capitalOutsideBudget = capital > ordinaryExposure ? capital - ordinaryExposure : 0n;
 
       const payload = {
-        ok: true,
-        stale: false,
-        fetchedAtUtc: new Date().toISOString(),
-        network: ACTIVE_NETWORK,
-        networkMagic: ACTIVE_NETWORK === "preprod" ? 1 : 42,
-        source:
-          ACTIVE_NETWORK === "preprod"
-            ? `Cardano Preprod (${PROVIDER_KIND.toUpperCase()} Live)`
-            : "Local Yaci DevKit",
-        demoVault: {
-          active: demoSnapshot.active,
-          status: demoSnapshot.active ? "ACTIVE" : "CLOSED",
-          policyId: demoSnapshot.scripts.policyId,
-          scriptHash: demoSnapshot.scripts.scriptHash,
-          vaultAddress: demoSnapshot.scripts.vaultAddress,
-          stateAssetUnit: demoSnapshot.scripts.stateAssetUnit,
-          utxoRef: demoSnapshot.utxoRef,
-          capitalLovelace: capital.toString(),
-          initialBudgetLovelace: (demoSnapshot.datum?.initialBudget ?? 0n).toString(),
-          remainingBudgetLovelace: availableMaob.toString(),
-          authorizationEpoch: (demoSnapshot.datum?.epoch ?? 0n).toString(),
-          stateVersion: (demoSnapshot.datum?.stateVersion ?? 0n).toString(),
-          ordinaryExposureLovelace: ordinaryExposure.toString(),
-          capitalOutsideBudgetLovelace: capitalOutsideBudget.toString(),
-          roles: DEMO_MANIFEST.roles,
-          manifestVerification: demoVerify,
-        },
-        settings: {
-          policyId: SETTINGS_MANIFEST.policyId,
-          tokenNameHex: SETTINGS_MANIFEST.tokenNameHex,
-          scriptAddress: SETTINGS_MANIFEST.scriptAddress,
-          authKeyHash: SETTINGS_MANIFEST.authKeyHash,
-          applyDelayMs: SETTINGS_MANIFEST.applyDelayMs,
-          utxoRef: demoSnapshot.settingsUtxoRef,
-          paused: demoSnapshot.settings?.paused ?? null,
-          status:
-            demoSnapshot.settings === null
-              ? "UNKNOWN"
-              : demoSnapshot.settings.paused
-                ? "PAUSED"
-                : "OPERATIONAL",
-          manifestVerification: settingsVerify,
-        },
+        ...inspected,
         certificationVault: {
           status: CERT_MANIFEST.status,
           policyId: CERT_MANIFEST.policyId,
@@ -368,7 +475,44 @@ export function createApp() {
     }
   });
 
-  // 4. Verified public manifests & historical certification evidence
+  // 3b. Inspect & verify ANY custom Vault + Settings manifest on-chain (QA007-03 / FC012)
+  app.post("/api/vaults/inspect", async (req, res) => {
+    try {
+      const body = req.body as {
+        vaultManifest?: VaultDeploymentManifest;
+        settingsManifest?: SettingsManifest;
+      };
+      if (!body.vaultManifest || !body.vaultManifest.seedUtxo || !body.vaultManifest.roles) {
+        return res.status(400).json({
+          ok: false,
+          category: "OFFCHAIN_VALIDATION",
+          error: "Valid public vaultManifest with seedUtxo and roles is required.",
+        });
+      }
+      const settingsM = body.settingsManifest ?? SETTINGS_MANIFEST;
+      const inspected = await inspectVaultAndSettings(body.vaultManifest, settingsM);
+      if (!inspected.demoVault.manifestVerification.checks.derivedPolicyMatches || !inspected.demoVault.manifestVerification.checks.derivedAddressMatches) {
+        return res.status(400).type("application/json").send(
+          safeJsonStringify({
+            ok: false,
+            category: "OFFCHAIN_VALIDATION",
+            error: "Imported manifest failed cryptographic derivation check (policyId/address mismatch).",
+            verification: inspected.demoVault.manifestVerification,
+          }),
+        );
+      }
+      return res.type("application/json").send(safeJsonStringify(inspected));
+    } catch (err) {
+      const classified = classifyError(err);
+      return res.status(400).json({
+        ok: false,
+        category: classified.category,
+        error: classified.sanitizedMessage,
+      });
+    }
+  });
+
+  // 4. Public manifests & historical audit
   app.get("/api/manifests", (_req, res) => {
     res.type("application/json").send(
       safeJsonStringify({
@@ -407,7 +551,7 @@ export function createApp() {
     );
   });
 
-  // 5. Pure-ADA collateral & UTxO freshness check (QA006-01 & RUN006-OBS-LACE-001)
+  // 5. Pure-ADA collateral check (single address)
   app.get("/api/collateral/check", async (req, res) => {
     try {
       const address = validateTestnetAddress(req.query.address, "address");
@@ -440,8 +584,7 @@ export function createApp() {
       );
     } catch (err) {
       const classified = classifyError(err);
-      const status = classified.category === "OFFCHAIN_VALIDATION" ? 400 : 503;
-      return res.status(status).json({
+      return res.status(classified.category === "OFFCHAIN_VALIDATION" ? 400 : 503).json({
         ok: false,
         category: classified.category,
         error: classified.sanitizedMessage,
@@ -449,7 +592,118 @@ export function createApp() {
     }
   });
 
-  // 6. Real MeshJS transaction build & Plutus V3 preflight evaluation
+  // 5b. Real CIP-30 UTxO CBOR Reconciliation across multiple wallet addresses (QA007-05 / FC021-FC024)
+  app.post("/api/wallet/reconcile", async (req, res) => {
+    try {
+      const body = req.body as {
+        addresses?: unknown;
+        walletUtxoCborHexes?: unknown;
+        walletUtxoRefs?: unknown;
+      };
+      if (!Array.isArray(body.addresses) || body.addresses.length === 0) {
+        return res.status(400).json({
+          ok: false,
+          category: "OFFCHAIN_VALIDATION",
+          error: "addresses array with at least one Bech32 testnet address is required.",
+        });
+      }
+      const uniqueAddresses = Array.from(
+        new Set(body.addresses.map((a, idx) => validateTestnetAddress(a, `addresses[${idx}]`))),
+      );
+
+      // Decode real CIP-30 UTxO CBOR hex strings reported by the wallet
+      const decodedWalletUtxos: ReturnType<typeof decodeCip30UtxoCbor>[] = [];
+      const reportedRefs = new Set<string>();
+      if (Array.isArray(body.walletUtxoCborHexes)) {
+        for (const hex of body.walletUtxoCborHexes) {
+          if (typeof hex !== "string") continue;
+          const decoded = decodeCip30UtxoCbor(hex);
+          decodedWalletUtxos.push(decoded);
+          reportedRefs.add(decoded.ref);
+        }
+      }
+      if (Array.isArray(body.walletUtxoRefs)) {
+        for (const r of body.walletUtxoRefs) {
+          if (typeof r === "string" && /^[0-9a-f]{64}#\d+$/i.test(r.trim())) {
+            reportedRefs.add(r.trim().toLowerCase());
+          }
+        }
+      }
+
+      // Query authoritative provider across ALL wallet addresses
+      const providerUtxoMap = new Map<string, ServerUtxo>();
+      for (const addr of uniqueAddresses) {
+        const list = await provider.fetchAddressUTxOs(addr);
+        for (const u of list) {
+          providerUtxoMap.set(`${u.input.txHash.toLowerCase()}#${u.input.outputIndex}`, u);
+        }
+      }
+
+      const providerUtxos = Array.from(providerUtxoMap.values());
+      const providerRefs = Array.from(providerUtxoMap.keys());
+      const walletRefsList = Array.from(reportedRefs);
+
+      const validRefs = walletRefsList.filter((r) => providerUtxoMap.has(r));
+      const staleRefs = walletRefsList.filter((r) => !providerUtxoMap.has(r));
+      const previewPreprodMismatch = walletRefsList.length > 0 && providerRefs.length === 0;
+      const mixedValidAndStale = validRefs.length > 0 && staleRefs.length > 0;
+      const reconciled = staleRefs.length === 0;
+
+      const assessment = assessCollateralSafety(providerUtxos);
+      const totalProviderLovelace = providerUtxos.reduce((acc, u) => {
+        const l = u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0";
+        return acc + BigInt(l);
+      }, 0n);
+      const totalWalletReportedLovelace = decodedWalletUtxos.reduce(
+        (acc, u) => acc + BigInt(u.lovelace),
+        0n,
+      );
+
+      return res.type("application/json").send(
+        safeJsonStringify({
+          ok: true,
+          reconciled,
+          checkedAtUtc: new Date().toISOString(),
+          network: ACTIVE_NETWORK,
+          addressesChecked: uniqueAddresses,
+          walletReportedRefs: walletRefsList,
+          providerLiveRefs: providerRefs,
+          validRefs,
+          staleRefs,
+          mixedValidAndStale,
+          previewPreprodMismatch,
+          totalProviderBalanceLovelace: totalProviderLovelace.toString(),
+          totalWalletReportedBalanceLovelace: totalWalletReportedLovelace.toString(),
+          reason: previewPreprodMismatch
+            ? `NETWORK MISMATCH (Preview vs Preprod): Wallet reports ${walletRefsList.length} Testnet UTxO(s), none of which exist on ${ACTIVE_NETWORK}.`
+            : mixedValidAndStale
+              ? `STALE UTXO DETECTED (RUN006-OBS-LACE-001 pattern): Wallet reports ${validRefs.length} valid and ${staleRefs.length} spent/stale UTxO(s) (${staleRefs.join(", ")}). Signing blocked until wallet resyncs.`
+              : staleRefs.length > 0
+                ? `STALE UTXO DETECTED: ${staleRefs.length} wallet-reported UTxO(s) are already spent or missing on ${ACTIVE_NETWORK}.`
+                : null,
+          collateral: {
+            ok: assessment.ok,
+            reason: assessment.reason ?? null,
+            selectedCollateralRef: assessment.selectedCollateralRef,
+            selectedCollateralLovelace: assessment.selectedCollateralLovelace,
+            operationalBalanceLovelace: assessment.operationalBalanceLovelace,
+            pureAdaUtxoCount: assessment.pureAdaUtxoCount,
+            totalUtxoCount: assessment.totalUtxoCount,
+            hasDedicatedRecommendedCollateral: assessment.hasDedicatedRecommendedCollateral,
+          },
+        }),
+      );
+    } catch (err) {
+      const classified = classifyError(err);
+      return res.status(400).json({
+        ok: false,
+        category: classified.category,
+        error: classified.sanitizedMessage,
+      });
+    }
+  });
+
+  // 6. Real MeshJS transaction build, Plutus V3 evaluation & Preflight Session Binding (QA007-01..04)
   app.post("/api/tx/preflight", async (req, res) => {
     try {
       const body = req.body as Record<string, unknown>;
@@ -458,33 +712,68 @@ export function createApp() {
       const expectedVaultUtxoRef =
         typeof body.expectedVaultUtxoRef === "string" ? body.expectedVaultUtxoRef.trim() : null;
 
-      // Guard against accidental mutation of public Demo Vault / Settings unless explicitly on Devnet
-      const targetScope = String(body.targetScope ?? "demo_public").trim();
-      if (ACTIVE_NETWORK === "preprod" && targetScope === "demo_public" && operation !== "create_vault") {
-        // We still build & evaluate (or check policy) for user preflight transparency,
-        // while flagging read-only protection clearly so public Demo Vault is never accidentally mutated.
-      }
+      const activeVaultManifest = (body.vaultManifest as VaultDeploymentManifest | undefined) ?? DEMO_MANIFEST;
+      const activeSettingsManifest = (body.settingsManifest as SettingsManifest | undefined) ?? SETTINGS_MANIFEST;
 
-      const payerUtxos = await provider.fetchAddressUTxOs(payerAddress);
+      // Unconditional server-side guard on public Preprod Demo Vault & Settings (FC010)
+      assertNotProtectedPublicPreprodTarget({
+        activeNetwork: ACTIVE_NETWORK,
+        operation,
+        vaultAddress: activeVaultManifest.vaultAddress,
+        vaultPolicyId: activeVaultManifest.policyId,
+        settingsAddress: activeSettingsManifest.scriptAddress,
+        settingsPolicyId: activeSettingsManifest.policyId,
+      });
+
+      // Fetch live UTxOs across payerAddress (and optional extra wallet addresses)
+      const payerAddresses = Array.isArray(body.payerAddresses)
+        ? Array.from(
+            new Set([
+              payerAddress,
+              ...(body.payerAddresses as string[]).map((a, i) =>
+                validateTestnetAddress(a, `payerAddresses[${i}]`),
+              ),
+            ]),
+          )
+        : [payerAddress];
+
+      const payerUtxoMap = new Map<string, ServerUtxo>();
+      for (const a of payerAddresses) {
+        const list = await provider.fetchAddressUTxOs(a);
+        for (const u of list) {
+          payerUtxoMap.set(`${u.input.txHash.toLowerCase()}#${u.input.outputIndex}`, u);
+        }
+      }
+      const payerUtxos = Array.from(payerUtxoMap.values());
       if (payerUtxos.length === 0) {
         return res.status(400).json({
           ok: false,
           reviewState: "PROVIDER_UNAVAILABLE",
           category: "INSUFFICIENT_FUNDS",
-          error: `No live UTxOs found on ${ACTIVE_NETWORK} for ${payerAddress}. Verify wallet network (Preprod vs Preview) and funding.`,
+          error: `No live UTxOs found on ${ACTIVE_NETWORK} for ${payerAddress}.`,
         });
       }
 
-      // Check stale UTxO consistency against wallet-reported UTxOs if supplied (RUN006-OBS-LACE-001)
-      if (Array.isArray(body.walletReportedUtxoRefs) && body.walletReportedUtxoRefs.length > 0) {
-        const liveSet = new Set(payerUtxos.map((u) => `${u.input.txHash}#${u.input.outputIndex}`));
-        const staleRefs = (body.walletReportedUtxoRefs as string[]).filter((r) => !liveSet.has(r));
+      // Real CIP-30 UTxO CBOR / ref freshness check before building (QA007-05)
+      const reportedRefs: string[] = [];
+      if (Array.isArray(body.walletUtxoCborHexes)) {
+        for (const hex of body.walletUtxoCborHexes) {
+          if (typeof hex === "string") reportedRefs.push(decodeCip30UtxoCbor(hex).ref);
+        }
+      }
+      if (Array.isArray(body.walletReportedUtxoRefs)) {
+        for (const r of body.walletReportedUtxoRefs) {
+          if (typeof r === "string") reportedRefs.push(r.trim().toLowerCase());
+        }
+      }
+      if (reportedRefs.length > 0) {
+        const staleRefs = reportedRefs.filter((r) => !payerUtxoMap.has(r));
         if (staleRefs.length > 0) {
           return res.status(409).json({
             ok: false,
             reviewState: "STALE_STATE",
             category: "LEDGER_PHASE1",
-            error: `Wallet reports ${staleRefs.length} UTxO(s) not present on ${ACTIVE_NETWORK} (possible stale wallet cache or Preview/Preprod mismatch). Operation blocked safely.`,
+            error: `Wallet reports ${staleRefs.length} spent/stale UTxO(s) absent from ${ACTIVE_NETWORK} (${staleRefs.join(", ")}). Operation blocked safely.`,
             staleRefs,
           });
         }
@@ -506,12 +795,177 @@ export function createApp() {
         collateralUtxo: collateralCheck.selectedCollateral,
       });
 
-      const contract = new FinancialFirewallContract({
-        provider,
-        network: "preprod",
-      });
+      const netInput = await getMeshNetworkInput();
+      const contract = new FinancialFirewallContract({ provider, network: netInput });
 
-      // Custom Create Vault flow (RUN007-F11)
+      // 6a. Launch Own Independent ContractsLibrary Settings (QA007-03 & QA007-04)
+      if (operation === "settings_launch") {
+        const applyDelayMs = Math.max(0, Number(body.applyDelayMs ?? 0));
+        const { built, deployment } = await launchSettings({
+          provider,
+          wallet: readOnlyWallet,
+          network: netInput,
+          applyDelay: applyDelayMs,
+          paused: false,
+        });
+        const ref = settingsRefFor(deployment, 0);
+        const inspection = inspectTransactionCbor(built.tx);
+        const pendingSettingsManifest: SettingsManifest = {
+          schemaVersion: "1.0.0",
+          network: "preprod",
+          networkMagic: 1,
+          deployedAtUtc: new Date().toISOString(),
+          policyId: ref.policyId,
+          tokenNameHex: ref.tokenName,
+          scriptAddress: ref.address,
+          seedUtxo: deployment.seedUtxo,
+          authKeyHash: deployment.authKeyHash,
+          applyDelayMs: deployment.applyDelay,
+          launchTxHash: built.txHash,
+          status: "ACTIVE",
+          representativeTxs: { launch: built.txHash },
+        };
+        const session = preflightStore.create({
+          operation,
+          network: ACTIVE_NETWORK,
+          vaultAddress: ref.address,
+          vaultUtxoRef: null,
+          payerAddress,
+          built,
+          inspection,
+          pendingSettingsManifest: pendingSettingsManifest as unknown as Record<string, unknown>,
+        });
+        return res.type("application/json").send(
+          safeJsonStringify({
+            ok: true,
+            preflightId: session.preflightId,
+            reviewState: "READY_FOR_SIGNATURE",
+            operation,
+            txHash: built.txHash,
+            unsignedTxCbor: built.tx,
+            estimatedFeeLovelace: inspection.feeLovelace,
+            requiredSigners: inspection.requiredSigners,
+            collateralRef: collateralCheck.selectedCollateralRef,
+            pendingSettingsManifest,
+            evaluation: {
+              kind: "PLUTUS_V3_REAL",
+              passed: true,
+              message: "ContractsLibrary Settings launch evaluated against Plutus V3.",
+            },
+          }),
+        );
+      }
+
+      // 6b. Settings Propose Pause / Unpause (QA007-04 / FC017, FC020)
+      if (operation === "settings_propose") {
+        const paused = Boolean(body.paused);
+        const settingsContract = new ProtocolSettings({
+          provider,
+          wallet: readOnlyWallet,
+          network: netInput,
+          deployment: {
+            seedUtxo: activeSettingsManifest.seedUtxo,
+            authKeyHash: activeSettingsManifest.authKeyHash,
+            applyDelay: activeSettingsManifest.applyDelayMs,
+          },
+        });
+        const { built, applyAfter } = await settingsContract.proposePaused(paused);
+        const inspection = inspectTransactionCbor(built.tx);
+        const session = preflightStore.create({
+          operation,
+          network: ACTIVE_NETWORK,
+          vaultAddress: activeSettingsManifest.scriptAddress,
+          vaultUtxoRef: null,
+          payerAddress,
+          built,
+          inspection,
+        });
+        return res.type("application/json").send(
+          safeJsonStringify({
+            ok: true,
+            preflightId: session.preflightId,
+            reviewState: "READY_FOR_SIGNATURE",
+            operation,
+            txHash: built.txHash,
+            unsignedTxCbor: built.tx,
+            estimatedFeeLovelace: inspection.feeLovelace,
+            requiredSigners: inspection.requiredSigners,
+            collateralRef: collateralCheck.selectedCollateralRef,
+            applyAfter,
+            evaluation: {
+              kind: "PLUTUS_V3_REAL",
+              passed: true,
+              message: `ContractsLibrary Settings propose(paused=${paused}) evaluated; applyAfter=${applyAfter}.`,
+            },
+          }),
+        );
+      }
+
+      // 6c. Settings Apply Pending Proposal respecting real chain-time delay (QA007-04 / FC018, FC020)
+      if (operation === "settings_apply") {
+        const settingsContract = new ProtocolSettings({
+          provider,
+          wallet: readOnlyWallet,
+          network: netInput,
+          deployment: {
+            seedUtxo: activeSettingsManifest.seedUtxo,
+            authKeyHash: activeSettingsManifest.authKeyHash,
+            applyDelay: activeSettingsManifest.applyDelayMs,
+          },
+        });
+        const current = await settingsContract.read();
+        if (!current.pending) {
+          return res.status(400).json({
+            ok: false,
+            reviewState: "BLOCKED_BY_POLICY",
+            category: "OFFCHAIN_VALIDATION",
+            error: "No pending Settings proposal exists on-chain. Execute Propose first.",
+          });
+        }
+        const nowChainMs = await getChainTimeMs(provider);
+        if (nowChainMs < current.pending.applyAfter) {
+          const waitSec = Math.ceil((current.pending.applyAfter - nowChainMs) / 1000);
+          return res.status(409).json({
+            ok: false,
+            reviewState: "BLOCKED_BY_POLICY",
+            category: "OFFCHAIN_VALIDATION",
+            error: `ContractsLibrary temporal apply window not yet reached. Wait ~${waitSec}s of chain time (applyAfter=${current.pending.applyAfter}, chainTime=${nowChainMs}).`,
+            applyAfter: current.pending.applyAfter,
+            chainTimeMs: nowChainMs,
+          });
+        }
+        const built = await settingsContract.apply(nowChainMs);
+        const inspection = inspectTransactionCbor(built.tx);
+        const session = preflightStore.create({
+          operation,
+          network: ACTIVE_NETWORK,
+          vaultAddress: activeSettingsManifest.scriptAddress,
+          vaultUtxoRef: null,
+          payerAddress,
+          built,
+          inspection,
+        });
+        return res.type("application/json").send(
+          safeJsonStringify({
+            ok: true,
+            preflightId: session.preflightId,
+            reviewState: "READY_FOR_SIGNATURE",
+            operation,
+            txHash: built.txHash,
+            unsignedTxCbor: built.tx,
+            estimatedFeeLovelace: inspection.feeLovelace,
+            requiredSigners: inspection.requiredSigners,
+            collateralRef: collateralCheck.selectedCollateralRef,
+            evaluation: {
+              kind: "PLUTUS_V3_REAL",
+              passed: true,
+              message: `ContractsLibrary Settings apply(paused=${current.pending.paused}) evaluated after chain-time window elapsed.`,
+            },
+          }),
+        );
+      }
+
+      // 6d. Create New Custom Vault Instance (QA007-03 / FC011)
       if (operation === "create_vault") {
         const capitalLovelace = validatePositiveLovelace(body.capitalLovelace, "capitalLovelace");
         const initialBudgetLovelace = validatePositiveLovelace(
@@ -549,6 +1003,7 @@ export function createApp() {
           body.recoveryDestination,
           "recoveryDestination",
         );
+
         const seedUtxo = collateralCheck.operationalUtxos[0];
         const config: FirewallConfig = {
           seedUtxo: { txHash: seedUtxo.input.txHash, outputIndex: seedUtxo.input.outputIndex },
@@ -557,8 +1012,8 @@ export function createApp() {
           renewalAuthority: { kind: "key", hash: renewalKeyHash },
           recoveryAuthority: { kind: "key", hash: recoveryKeyHash },
           recoveryDestination,
-          settingsPolicyId: SETTINGS_MANIFEST.policyId,
-          settingsTokenNameHex: SETTINGS_MANIFEST.tokenNameHex,
+          settingsPolicyId: activeSettingsManifest.policyId,
+          settingsTokenNameHex: activeSettingsManifest.tokenNameHex,
         };
 
         const { built, scripts } = await contract.buildInitialize({
@@ -568,21 +1023,73 @@ export function createApp() {
           capitalLovelace,
           initialBudgetLovelace,
         });
+        const inspection = inspectTransactionCbor(built.tx);
+        const pendingVaultManifest: VaultDeploymentManifest = {
+          schemaVersion: "1.0.0",
+          instanceRole: "demo_vault",
+          network: "preprod",
+          networkMagic: 1,
+          deployedAtUtc: new Date().toISOString(),
+          sourceCommit: DEMO_MANIFEST.sourceCommit,
+          blueprintSha256: DEMO_MANIFEST.blueprintSha256,
+          unparameterizedScriptHash: DEMO_MANIFEST.unparameterizedScriptHash,
+          policyId: scripts.policyId,
+          scriptHash: scripts.scriptHash,
+          vaultAddress: scripts.vaultAddress,
+          stateTokenNameHex: DEFAULT_STATE_TOKEN_NAME_HEX,
+          stateAssetUnit: scripts.stateAssetUnit,
+          seedUtxo: config.seedUtxo,
+          roles: {
+            operatorKeyHash,
+            renewalAuthorityKeyHash: renewalKeyHash,
+            recoveryAuthorityKeyHash: recoveryKeyHash,
+            recoveryDestinationAddress: recoveryDestination,
+          },
+          settings: {
+            policyId: activeSettingsManifest.policyId,
+            tokenNameHex: activeSettingsManifest.tokenNameHex,
+            scriptAddress: activeSettingsManifest.scriptAddress,
+          },
+          initialCapitalLovelace: capitalLovelace.toString(),
+          initialBudgetLovelace: initialBudgetLovelace.toString(),
+          initializationTxHash: built.txHash,
+          status: "ACTIVE",
+          representativeTxs: { initialize: built.txHash },
+        };
+
+        const session = preflightStore.create({
+          operation,
+          network: ACTIVE_NETWORK,
+          vaultAddress: scripts.vaultAddress,
+          vaultUtxoRef: null,
+          payerAddress,
+          built,
+          inspection,
+          pendingVaultManifest: pendingVaultManifest as unknown as Record<string, unknown>,
+        });
 
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
+            preflightId: session.preflightId,
             reviewState: "READY_FOR_SIGNATURE",
             operation,
             txHash: built.txHash,
             unsignedTxCbor: built.tx,
+            estimatedFeeLovelace: inspection.feeLovelace,
+            requiredSigners: inspection.requiredSigners,
             collateralRef: collateralCheck.selectedCollateralRef,
+            scripts,
+            pendingVaultManifest,
+            settingsOwnershipModel:
+              activeSettingsManifest.policyId === SETTINGS_MANIFEST.policyId
+                ? "SHARED_SETTINGS"
+                : "OWN_SETTINGS",
             evaluation: {
               kind: "PLUTUS_V3_REAL",
               passed: true,
-              message: "Unsigned transaction built and evaluated against Plutus V3 validator.",
+              message: "Unsigned Create Vault transaction built and evaluated against Plutus V3.",
             },
-            scripts,
             before: { capitalLovelace: "0", remainingBudgetLovelace: "0", epoch: "0" },
             after: {
               capitalLovelace: capitalLovelace.toString(),
@@ -593,13 +1100,13 @@ export function createApp() {
         );
       }
 
-      // Existing vault operations (Spend, Deposit, RenewBudget, Recover)
-      const config = manifestToFirewallConfig(DEMO_MANIFEST);
-      const vaultService = new FirewallVaultService({ provider, network: "preprod" });
+      // 6e. Operations on Selected Vault Instance (Spend, Deposit, RenewBudget, Recover)
+      const config = manifestToFirewallConfig(activeVaultManifest);
+      const vaultService = new FirewallVaultService({ provider, network: netInput });
       const settingsRef = {
-        policyId: SETTINGS_MANIFEST.policyId,
-        tokenName: SETTINGS_MANIFEST.tokenNameHex,
-        address: SETTINGS_MANIFEST.scriptAddress,
+        policyId: activeSettingsManifest.policyId,
+        tokenName: activeSettingsManifest.tokenNameHex,
+        address: activeSettingsManifest.scriptAddress,
       };
       const snap = await vaultService.readVaultSnapshot(config, settingsRef);
       if (!snap.active || !snap.utxo || !snap.datum) {
@@ -607,7 +1114,7 @@ export function createApp() {
           ok: false,
           reviewState: "STALE_STATE",
           category: "OFFCHAIN_VALIDATION",
-          error: "Target vault is no longer active on-chain.",
+          error: "Selected vault instance is no longer active on-chain.",
         });
       }
       if (expectedVaultUtxoRef && snap.utxoRef !== expectedVaultUtxoRef) {
@@ -615,7 +1122,7 @@ export function createApp() {
           ok: false,
           reviewState: "STALE_STATE",
           category: "LEDGER_PHASE1",
-          error: `Vault UTxO changed since last refresh (expected ${expectedVaultUtxoRef}, live ${snap.utxoRef}). Refresh before retrying.`,
+          error: `Vault UTxO changed since last refresh (expected ${expectedVaultUtxoRef}, live ${snap.utxoRef}).`,
         });
       }
 
@@ -655,13 +1162,26 @@ export function createApp() {
           recipientAddress,
           settingsUtxo: settingsUtxoInfo.utxo,
         });
+        const inspection = inspectTransactionCbor(built.tx);
+        const session = preflightStore.create({
+          operation,
+          network: ACTIVE_NETWORK,
+          vaultAddress: snap.scripts.vaultAddress,
+          vaultUtxoRef: snap.utxoRef,
+          payerAddress,
+          built,
+          inspection,
+        });
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
+            preflightId: session.preflightId,
             reviewState: "READY_FOR_SIGNATURE",
             operation,
             txHash: built.txHash,
             unsignedTxCbor: built.tx,
+            estimatedFeeLovelace: inspection.feeLovelace,
+            requiredSigners: inspection.requiredSigners,
             collateralRef: collateralCheck.selectedCollateralRef,
             vaultUtxoRef: snap.utxoRef,
             evaluation: {
@@ -691,13 +1211,26 @@ export function createApp() {
           vaultUtxo: snap.utxo,
           depositLovelace: amountLovelace,
         });
+        const inspection = inspectTransactionCbor(built.tx);
+        const session = preflightStore.create({
+          operation,
+          network: ACTIVE_NETWORK,
+          vaultAddress: snap.scripts.vaultAddress,
+          vaultUtxoRef: snap.utxoRef,
+          payerAddress,
+          built,
+          inspection,
+        });
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
+            preflightId: session.preflightId,
             reviewState: "READY_FOR_SIGNATURE",
             operation,
             txHash: built.txHash,
             unsignedTxCbor: built.tx,
+            estimatedFeeLovelace: inspection.feeLovelace,
+            requiredSigners: inspection.requiredSigners,
             collateralRef: collateralCheck.selectedCollateralRef,
             vaultUtxoRef: snap.utxoRef,
             evaluation: {
@@ -730,13 +1263,26 @@ export function createApp() {
           vaultUtxo: snap.utxo,
           newBudgetLovelace,
         });
+        const inspection = inspectTransactionCbor(built.tx);
+        const session = preflightStore.create({
+          operation,
+          network: ACTIVE_NETWORK,
+          vaultAddress: snap.scripts.vaultAddress,
+          vaultUtxoRef: snap.utxoRef,
+          payerAddress,
+          built,
+          inspection,
+        });
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
+            preflightId: session.preflightId,
             reviewState: "READY_FOR_SIGNATURE",
             operation,
             txHash: built.txHash,
             unsignedTxCbor: built.tx,
+            estimatedFeeLovelace: inspection.feeLovelace,
+            requiredSigners: inspection.requiredSigners,
             collateralRef: collateralCheck.selectedCollateralRef,
             vaultUtxoRef: snap.utxoRef,
             evaluation: {
@@ -764,13 +1310,26 @@ export function createApp() {
           payerWallet: readOnlyWallet,
           vaultUtxo: snap.utxo,
         });
+        const inspection = inspectTransactionCbor(built.tx);
+        const session = preflightStore.create({
+          operation,
+          network: ACTIVE_NETWORK,
+          vaultAddress: snap.scripts.vaultAddress,
+          vaultUtxoRef: snap.utxoRef,
+          payerAddress,
+          built,
+          inspection,
+        });
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
+            preflightId: session.preflightId,
             reviewState: "READY_FOR_SIGNATURE",
             operation,
             txHash: built.txHash,
             unsignedTxCbor: built.tx,
+            estimatedFeeLovelace: inspection.feeLovelace,
+            requiredSigners: inspection.requiredSigners,
             collateralRef: collateralCheck.selectedCollateralRef,
             vaultUtxoRef: snap.utxoRef,
             fixedRecoveryDestination: config.recoveryDestination,
@@ -794,37 +1353,6 @@ export function createApp() {
         );
       }
 
-      // Settings management helper verification (propose/apply metadata)
-      if (operation === "settings_propose") {
-        const paused = Boolean(body.paused);
-        const settingsContract = new ProtocolSettings({
-          provider,
-          wallet: readOnlyWallet,
-          network: "preprod",
-          deployment: {
-            seedUtxo: SETTINGS_MANIFEST.seedUtxo,
-            authKeyHash: SETTINGS_MANIFEST.authKeyHash,
-            applyDelay: SETTINGS_MANIFEST.applyDelayMs,
-          },
-        });
-        const { built } = await settingsContract.proposePaused(paused);
-        return res.type("application/json").send(
-          safeJsonStringify({
-            ok: true,
-            reviewState: "READY_FOR_SIGNATURE",
-            operation,
-            txHash: built.txHash,
-            unsignedTxCbor: built.tx,
-            collateralRef: collateralCheck.selectedCollateralRef,
-            evaluation: {
-              kind: "PLUTUS_V3_REAL",
-              passed: true,
-              message: `ContractsLibrary Settings propose(paused=${paused}) evaluated successfully.`,
-            },
-          }),
-        );
-      }
-
       return res.status(400).json({
         ok: false,
         reviewState: "BLOCKED_BY_POLICY",
@@ -832,6 +1360,15 @@ export function createApp() {
         error: `Unsupported operation "${operation}".`,
       });
     } catch (err) {
+      if (err instanceof TxIntegrityError) {
+        return res.status(403).json({
+          ok: false,
+          reviewState: "BLOCKED_BY_POLICY",
+          category: "OFFCHAIN_VALIDATION",
+          code: err.code,
+          error: err.message,
+        });
+      }
       const classified = classifyError(err);
       return res.status(400).json({
         ok: false,
@@ -847,38 +1384,125 @@ export function createApp() {
     }
   });
 
-  // 7. Submit user-signed CBOR transaction (never signs server-side)
+  // 7. Cryptographically Verified Pre-Submission Assembly & Submit (QA007-01 & QA007-02)
   app.post("/api/tx/submit", async (req, res) => {
     try {
-      const body = req.body as { signedTxCbor?: unknown; expectedTxHash?: unknown };
-      if (typeof body.signedTxCbor !== "string" || !/^[0-9a-f]{40,}$/i.test(body.signedTxCbor)) {
+      const body = req.body as {
+        preflightId?: unknown;
+        witnessSetCbor?: unknown;
+        signedTxCbor?: unknown;
+      };
+
+      // Step 1: Validate short-lived preflight session BEFORE touching provider (FC009)
+      if (typeof body.preflightId !== "string" || !body.preflightId.trim()) {
         return res.status(400).json({
           ok: false,
+          code: "PREFLIGHT_REQUIRED",
           category: "OFFCHAIN_VALIDATION",
-          error: "signedTxCbor must be a valid hex CBOR transaction string.",
+          error: "Direct submission rejected: valid preflightId from /api/tx/preflight is mandatory.",
         });
       }
-      const txHash = await provider.submitTx(body.signedTxCbor);
-      if (typeof body.expectedTxHash === "string" && body.expectedTxHash && body.expectedTxHash !== txHash) {
+
+      const lookup = preflightStore.getValid(body.preflightId.trim());
+      if (!lookup.ok) {
         return res.status(409).json({
           ok: false,
+          code: lookup.code,
           category: "OFFCHAIN_VALIDATION",
-          error: `Submitted txHash (${txHash}) did not match reviewed txHash (${body.expectedTxHash}).`,
+          error: lookup.reason,
         });
       }
+      const session = lookup.record;
+
+      // Step 2: Re-enforce unconditional server-side public Preprod protection (FC010)
+      assertNotProtectedPublicPreprodTarget({
+        activeNetwork: ACTIVE_NETWORK,
+        operation: session.operation,
+        vaultAddress: session.vaultAddress,
+        settingsAddress: session.vaultAddress,
+      });
+
+      // Step 3: Assemble from CIP-30 witness set OR verify externally assembled signedTxCbor BEFORE provider (FC001-FC008)
+      let finalSignedCbor: string;
+      let verifiedInspection: ReturnType<typeof inspectTransactionCbor>;
+
+      if (typeof body.witnessSetCbor === "string" && body.witnessSetCbor.trim().length > 0) {
+        const assembled = await assembleSignedTxFromWitnessSet({
+          built: session.built,
+          witnessSetCbor: body.witnessSetCbor.trim(),
+        });
+        finalSignedCbor = assembled.signedTxCbor;
+        verifiedInspection = assembled.after;
+      } else if (typeof body.signedTxCbor === "string" && body.signedTxCbor.trim().length > 0) {
+        verifiedInspection = verifySignedTxBeforeSubmission({
+          expected: session.inspection,
+          signedTxCbor: body.signedTxCbor.trim(),
+          authorizedNetwork: ACTIVE_NETWORK,
+        });
+        finalSignedCbor = body.signedTxCbor.trim();
+      } else {
+        return res.status(400).json({
+          ok: false,
+          code: "MISSING_SIGNATURE_PAYLOAD",
+          category: "OFFCHAIN_VALIDATION",
+          error: "Provide either CIP-30 witnessSetCbor or assembled signedTxCbor.",
+        });
+      }
+
+      // Step 4: Re-check live vault UTxO freshness right before submit (FC024)
+      if (session.vaultUtxoRef && session.vaultAddress) {
+        const liveVaultUtxos = await provider.fetchAddressUTxOs(session.vaultAddress);
+        const stillUnspent = liveVaultUtxos.some(
+          (u) => `${u.input.txHash.toLowerCase()}#${u.input.outputIndex}` === session.vaultUtxoRef?.toLowerCase(),
+        );
+        if (!stillUnspent) {
+          return res.status(409).json({
+            ok: false,
+            code: "UTXO_SPENT_AFTER_REVIEW",
+            category: "LEDGER_PHASE1",
+            error: `Vault input UTxO ${session.vaultUtxoRef} was spent after preflight review. Submission aborted before provider.`,
+          });
+        }
+      }
+
+      // Step 5: Consume single-use preflight session and submit verified full signed CBOR
+      preflightStore.markConsumed(session.preflightId);
+      const txHash = await provider.submitTx(finalSignedCbor);
+
       return res.json({
         ok: true,
         txHash,
+        verifiedTxHash: verifiedInspection.txHash,
+        bodyHashVerifiedBeforeSubmit: true,
+        vkeyWitnessCount: verifiedInspection.vkeyWitnessCount,
+        plutusV3ScriptsPreserved: verifiedInspection.plutusV3ScriptsCount,
+        redeemersPreserved: verifiedInspection.redeemersCount,
+        pendingVaultManifest: session.pendingVaultManifest ?? null,
+        pendingSettingsManifest: session.pendingSettingsManifest ?? null,
         explorerUrl:
           ACTIVE_NETWORK === "preprod"
             ? `https://preprod.cardanoscan.io/transaction/${txHash}`
             : null,
       });
     } catch (err) {
+      if (err instanceof TxIntegrityError) {
+        return res.status(400).json({
+          ok: false,
+          code: err.code,
+          category: "OFFCHAIN_VALIDATION",
+          error: err.message,
+        });
+      }
       const classified = classifyError(err);
-      return res.status(400).json({
+      const httpCode =
+        classified.category === "NETWORK_TIMEOUT" || classified.category === "PROVIDER_ERROR"
+          ? 504
+          : 400;
+      return res.status(httpCode).json({
         ok: false,
         category: classified.category,
+        ambiguousSubmission:
+          classified.category === "NETWORK_TIMEOUT" || classified.category === "PROVIDER_ERROR",
         error: classified.sanitizedMessage,
       });
     }
@@ -922,14 +1546,16 @@ export function createApp() {
     }
   });
 
-  return app;
+  return { app, preflightStore };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const app = createApp();
+  const { app } = createApp();
   app.listen(PORT, "127.0.0.1", () => {
+    const net = (process.env.CARDANO_NETWORK ?? "preprod").trim().toLowerCase();
+    const prov = (process.env.CARDANO_PROVIDER ?? "koios").trim().toLowerCase();
     console.log(
-      `[AI Financial Firewall BFF] listening on http://127.0.0.1:${PORT} (network=${ACTIVE_NETWORK}, provider=${PROVIDER_KIND}, authConfigured=${tokenConfigured})`,
+      `[AI Financial Firewall BFF] listening on http://127.0.0.1:${PORT} (network=${net}, provider=${prov})`,
     );
   });
 }
