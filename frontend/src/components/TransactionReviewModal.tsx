@@ -1,8 +1,8 @@
 import React from "react";
-import { AlertTriangle, CheckCircle2, Lock, ShieldAlert, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Cpu, Lock, ShieldAlert, X } from "lucide-react";
 
 import { formatLovelaceToAda, formatShortHash } from "../domain/serialization";
-import type { TransactionReviewPayload } from "../domain/types";
+import type { RiskSeverity, TransactionReviewPayload } from "../domain/types";
 
 interface TransactionReviewModalProps {
   review: TransactionReviewPayload | null;
@@ -22,6 +22,13 @@ const STATE_LABELS: Record<TransactionReviewPayload["reviewState"], { text: stri
   PROVIDER_UNAVAILABLE: { text: "PROVIDER UNAVAILABLE", cls: "badge-danger" },
 };
 
+const SEVERITY_BADGE: Record<RiskSeverity, string> = {
+  LOW: "badge-safe",
+  MEDIUM: "badge-warn",
+  HIGH: "badge-danger",
+  CRITICAL: "badge-danger",
+};
+
 export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
   review,
   onClose,
@@ -31,6 +38,10 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
   if (!review) return null;
 
   const meta = STATE_LABELS[review.reviewState];
+  const risk = review.riskAssessment;
+  const triggeredFactors = risk ? risk.factors.filter((f) => f.triggered) : [];
+
+  // Advisory AI NEVER enables a contract-blocked transaction (Layer D prevails unconditionally)
   const canSign =
     review.reviewState === "READY_FOR_SIGNATURE" &&
     review.evaluation.passed &&
@@ -112,6 +123,139 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
             </div>
           </div>
         ))}
+
+        {/* RUN008 — Integrated AI Risk Sentinel Pre-Signature Panel */}
+        {risk && (
+          <section
+            className="card-elevated"
+            style={{ marginBottom: 14, borderLeft: "3px solid var(--accent-blue)" }}
+            data-testid="tx-review-risk-panel"
+          >
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 8,
+                marginBottom: 10,
+              }}
+            >
+              <strong style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Cpu size={16} aria-hidden="true" />
+                AI Risk Sentinel — Pre-Signature Assessment
+              </strong>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                <span className={`badge ${SEVERITY_BADGE[risk.severity]}`} data-testid="tx-risk-severity">
+                  Risk: {risk.severity} ({risk.deterministicScore}/100)
+                </span>
+                <span
+                  className={`badge ${
+                    risk.aiStatus === "AI_AVAILABLE" ? "badge-info" : "badge-warn"
+                  }`}
+                  data-testid="tx-risk-ai-status"
+                >
+                  {risk.aiStatus}
+                </span>
+                <span className="badge badge-neutral">Advisory · Zero Authority</span>
+              </div>
+            </div>
+
+            {risk.promptInjectionDetected && (
+              <div className="banner banner-warn" style={{ marginBottom: 8 }}>
+                <div>
+                  <strong>Security Notice:</strong> Untrusted input contained a prompt-injection
+                  pattern and was neutralized as non-executable telemetry.
+                </div>
+              </div>
+            )}
+
+            {risk.aiAssessment.contradictsOnChainPolicy && risk.aiAssessment.contradictionNote && (
+              <div className="banner banner-danger" style={{ marginBottom: 8 }}>
+                <div>
+                  <strong>Protocol Enforcement Prevails:</strong> {risk.aiAssessment.contradictionNote}
+                </div>
+              </div>
+            )}
+
+            <div style={{ fontSize: "0.86rem", display: "grid", gap: 6 }}>
+              <div>
+                <strong>Layer A — Deterministic Baseline:</strong> {risk.explanation}
+              </div>
+
+              {risk.aiAssessment.status === "AI_AVAILABLE" && risk.aiAssessment.contextualExplanation ? (
+                <div
+                  style={{
+                    padding: 10,
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-input)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                  data-testid="tx-risk-ai-analysis"
+                >
+                  <div>
+                    <strong>
+                      Layer B — Genuine AI Contextual Analysis ({risk.aiAssessment.modelId} ·{" "}
+                      {risk.aiAssessment.latencyMs ?? 0} ms):
+                    </strong>{" "}
+                    {risk.aiAssessment.contextualExplanation}
+                  </div>
+                  {risk.aiAssessment.detectedPatterns.length > 0 && (
+                    <div style={{ marginTop: 4, color: "var(--text-secondary)" }}>
+                      <strong>Patterns:</strong> {risk.aiAssessment.detectedPatterns.join(" · ")}
+                    </div>
+                  )}
+                  {risk.aiAssessment.uncertainties.length > 0 && (
+                    <div style={{ marginTop: 4, color: "var(--text-muted)" }}>
+                      <strong>Uncertainties:</strong> {risk.aiAssessment.uncertainties.join(" · ")}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div
+                  className="banner banner-warn"
+                  style={{ marginBottom: 0, padding: "8px 10px" }}
+                  data-testid="tx-risk-degraded-banner"
+                >
+                  <div>
+                    <strong>Degraded AI Mode ({risk.aiStatus}):</strong>{" "}
+                    {risk.aiAssessment.degradedReason ??
+                      "External/local AI inference unavailable. Deterministic Layer A and Cardano Plutus V3 enforcement remain active. Absence of AI does not imply absence of risk."}
+                  </div>
+                </div>
+              )}
+
+              {triggeredFactors.length > 0 && (
+                <div>
+                  <strong>Triggered Evidence Signals ({triggeredFactors.length}):</strong>{" "}
+                  {triggeredFactors
+                    .slice(0, 5)
+                    .map((f) => `${f.code} [${f.observedValue}]`)
+                    .join(" · ")}
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  color: "var(--text-muted)",
+                  fontSize: "0.78rem",
+                }}
+              >
+                <span>
+                  Advisory Recommendation: <strong>{risk.recommendation}</strong>
+                </span>
+                <span className="mono" data-testid="tx-risk-fingerprint">
+                  Fingerprint: {risk.binding.inputFingerprint.slice(0, 16)} · Age:{" "}
+                  {Math.round(risk.binding.dataAgeMs / 1000)}s · Source: {risk.provenance.primarySource}
+                </span>
+              </div>
+            </div>
+          </section>
+        )}
 
         <div className="card-elevated" style={{ marginBottom: 14 }}>
           <div className="kv-list">

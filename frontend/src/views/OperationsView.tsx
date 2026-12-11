@@ -24,7 +24,7 @@ import type {
   TransactionReviewPayload,
   WalletSession,
 } from "../domain/types";
-import { requestTxPreflight } from "../services/api";
+import { requestSentinelAssess, requestTxPreflight } from "../services/api";
 
 export type OperationsSubTab = "spend" | "deposit" | "renew" | "recover" | "create";
 
@@ -132,6 +132,46 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
     };
   }
 
+  async function attachAdvisoryRisk(review: TransactionReviewPayload) {
+    if (!demo) return;
+    if (
+      review.operation !== "spend" &&
+      review.operation !== "deposit" &&
+      review.operation !== "renew_budget" &&
+      review.operation !== "recover"
+    ) {
+      return;
+    }
+    try {
+      const { assessment } = await requestSentinelAssess({
+        vaultPolicyId: demo.policyId,
+        authorizationEpoch: demo.authorizationEpoch,
+        operation: review.operation,
+        requestedAmountLovelace: review.amountLovelace,
+        remainingMaobLovelace: demo.remainingBudgetLovelace,
+        initialMaobLovelace: demo.initialBudgetLovelace,
+        vaultCapitalLovelace: demo.capitalLovelace,
+        recipientAddress: review.recipientAddress,
+        initiatorKeyHash: wallet.paymentKeyHash ?? undefined,
+        connectedAuthority: wallet.authorityRole,
+        requiredAuthority: review.requiredAuthority,
+        settingsPaused: settings?.paused ?? false,
+        vaultUtxoRef: demo.utxoRef,
+        txBodyHash: review.txHash ?? null,
+        preflightId: review.preflightId ?? null,
+        reviewState: review.reviewState,
+        evaluationPassed: review.evaluation.passed,
+        evaluationMessage: review.rejectionReason ?? review.evaluation.message,
+        staleUtxoDetected: wallet.staleUtxoRefs.length > 0,
+        networkMismatchDetected: Boolean(wallet.mainnetBlocked || wallet.networkMismatchReason),
+        providerInconsistent: !demo.manifestVerification.ok,
+      });
+      review.riskAssessment = assessment;
+    } catch {
+      // Never block pre-signature review if advisory sentinel endpoint is temporarily unreachable
+    }
+  }
+
   async function runPreflight(op: OperationsSubTab) {
     setFormError(null);
     if (wallet.mainnetBlocked) {
@@ -190,6 +230,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             category: "VALIDATOR_PHASE2",
             message: "Protocol is paused — Plutus V3 Spend validator rejects all ordinary debits.",
           };
+          await attachAdvisoryRisk(review);
           onOpenReview(review);
           return;
         }
@@ -206,6 +247,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             category: "VALIDATOR_PHASE2",
             message: "INV02/INV03 boundary violated: ordinary debit exceeds remaining MAOB.",
           };
+          await attachAdvisoryRisk(review);
           onOpenReview(review);
           return;
         }
@@ -220,6 +262,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             category: "VALIDATOR_PHASE2",
             message: "Operator signature required by financial_firewall.ak spend validator.",
           };
+          await attachAdvisoryRisk(review);
           onOpenReview(review);
           return;
         }
@@ -234,6 +277,8 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
           settingsManifest: targetSettingsManifest,
           amountLovelace: amt.toString(),
           recipientAddress: spendRecipient.trim(),
+          connectedAuthority: wallet.authorityRole,
+          initiatorKeyHash: wallet.paymentKeyHash ?? undefined,
         });
         applyServerPreflight(review, resp);
         onOpenReview(review);
@@ -474,6 +519,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
       review.collateralRef = resp.collateralRef ?? review.collateralRef;
       review.pendingVaultManifest = resp.pendingVaultManifest;
       review.pendingSettingsManifest = resp.pendingSettingsManifest;
+      review.riskAssessment = resp.riskAssessment ?? review.riskAssessment;
       review.evaluation = resp.evaluation ?? {
         kind: "PLUTUS_V3_REAL",
         passed: true,
@@ -483,6 +529,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
       review.reviewState =
         (resp.reviewState as TransactionReviewPayload["reviewState"]) || "EVALUATION_FAILED";
       review.rejectionReason = resp.error ?? "Preflight evaluation failed.";
+      review.riskAssessment = resp.riskAssessment ?? review.riskAssessment;
       review.evaluation = {
         kind: resp.category === "VALIDATOR_PHASE2" ? "PLUTUS_V3_REAL" : "OFFCHAIN_PREFLIGHT",
         passed: false,

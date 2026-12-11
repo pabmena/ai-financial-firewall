@@ -33,10 +33,13 @@ Core on-chain guarantees enforced by Cardano Plutus V3 validators:
   - Aiken Plutus V3 multivalidator (`on-chain/validators/financial_firewall.ak`, unparameterized hash `7c6b614ed81db652e7e299d276aa974fcec4eeab88f0e5949a22dade`) + effective `ContractsLibrary` integration (`contracts_library/authorization` + `Settings`).
   - Browser-safe MeshJS v2 off-chain library (`off-chain/src/firewall/`): authenticated Koios Preprod (primary), Blockfrost Preprod (optional fallback), Yaci DevKit (local Devnet), strict network gate, pure-ADA collateral guard (`QA006-01`), BigInt-safe serialization (`QA006-02`), strict rejection classifier, transaction lifecycle manager, read-only `FirewallVaultService`, and public deployment manifest verifier.
   - **Live Cardano Preprod Deployments (`network_magic = 1`):** ContractsLibrary `Settings` (`ACTIVE`, `paused=false`), `Certification Vault` (`CLOSED`, 2 epochs + terminal recovery, `0 lovelace` discrepancy), and live `Demo Vault` (`ACTIVE`, `1,000 tADA / 100 tADA MAOB`).
-  - **Enterprise Treasury Protection Console (`frontend/`):** React + strict TypeScript + Vite SPA paired with a hardened allowlisted local BFF keeping provider tokens strictly server-side; live Preprod Overview, Financial Exposure Simulator, Lace-prioritized CIP-30 adapter with Mainnet & Preview/Preprod guards, Authority & Policy Center, Treasury Operations (`Spend`, `Deposit`, `RenewBudget`, `Recovery Center`, `Create Vault`), Blockaid/BitGo-inspired Transaction Review & Lifecycle Monitor, On-Chain Audit Center, Business Overview, and frozen `RUN008` AI Risk Sentinel contracts.
+  - **Enterprise Treasury Protection Console (`frontend/`):** React + strict TypeScript + Vite SPA paired with a hardened allowlisted local BFF keeping provider & AI credentials strictly server-side; live Preprod Overview, Financial Exposure Simulator, Lace-prioritized CIP-30 witness-set assembly & UTxO CBOR reconciliation (`QA007-01`/`QA007-05`), pre-submission CBOR integrity & server-side public Preprod protection (`QA007-02`), multi-instance Custom Vault lifecycle (`QA007-03`), real ContractsLibrary Settings Propose+Apply (`QA007-04`), Blockaid/BitGo-inspired Transaction Review & Lifecycle Monitor, On-Chain Audit Center, and Business Overview.
+  - **AI Risk Sentinel (`frontend/server/risk/` — RUN008):** Dual-layer explainable financial risk intelligence strictly **advisory with zero financial authority** (`INV10`):
+    - *Layer A (Deterministic Risk Engine):* 16 financial, behavioral, and state-integrity signals computed in pure `BigInt` integer arithmetic with anti-double-counting correlated groups and explicit `INSUFFICIENT_HISTORY` reporting.
+    - *Layer B (Genuine AI Contextual Intelligence):* Configurable read-only LLM adapter supporting USD 0 local open-weights (`llama_cpp` with `Qwen2.5-1.5B-Instruct` Apache 2.0 or `ollama`), Google Gemini API Free Tier (`gemini`), allowlisted OpenAI-compatible Free Tiers (`openai_compatible`), or explicit `none` (`DETERMINISTIC_ONLY`). Includes prompt-injection neutralization, strict JSON Schema validation, anti-SSRF host allowlisting, anti-hallucination factual grounding verification, and unconditional Cardano protocol prevalence.
+    - *Layer C & D Integration:* Pre-signature assessment bound to `preflightId`/`txHash`/`inputFingerprint` inside `TransactionReviewModal` and the interactive **AI Risk Sentinel Dashboard** (with 4 labeled demonstration scenarios and graceful degradation preserving independent recovery even when AI is offline).
 - **Planned (Not Yet Implemented):**
-  - **RUN008:** Non-custodial AI Risk Sentinel scoring & anomaly explanations (strictly advisory, zero financial authority).
-  - **RUN009+:** Property-based fuzzing (`OBS06`), full primary negative evidence consolidation (`QA006-03`), and final competition pitch & financial model.
+  - **RUN009+:** Property-based fuzzing (`OBS06`), full primary negative evidence consolidation (`QA006-03`), hereditary `QA007.01` hardening items, manual Chrome Lace extension interactive decline verification (`FC029`), and final competition pitch & financial model.
 
 ---
 
@@ -65,9 +68,19 @@ KOIOS_API_TOKEN=<your_free_koios_preprod_token>
 # Optional alternative:
 # CARDANO_PROVIDER=blockfrost
 # BLOCKFROST_PROJECT_ID=preprod<your_project_id>
+
+# Optional AI Risk Sentinel (USD 0 — strictly server-side, zero financial authority):
+# Option A (Local open-weights, zero API key): AI_PROVIDER=llama_cpp or AI_PROVIDER=ollama
+# Option B (Cloud free tier): AI_PROVIDER=gemini, AI_MODEL=gemini-2.0-flash, AI_API_KEY=<your_free_key>
+# Option C (Deterministic Layer A only): AI_PROVIDER=none
+AI_PROVIDER=llama_cpp
+AI_MODEL=qwen2.5-1.5b-instruct-q4_k_m
+AI_BASE_URL=http://127.0.0.1:8088/v1
+AI_API_KEY=
+AI_REQUEST_TIMEOUT_MS=45000
 ```
 
-> **Credential Boundary:** `KOIOS_API_TOKEN` and `BLOCKFROST_PROJECT_ID` are read exclusively by the local Node BFF (`frontend/server/index.ts`) and are never bundled into `frontend/dist` or exposed to the browser.
+> **Credential Boundary:** `KOIOS_API_TOKEN`, `BLOCKFROST_PROJECT_ID`, and `AI_API_KEY` are read exclusively by the local Node BFF (`frontend/server/index.ts`) and are never bundled into `frontend/dist` or exposed to the browser. If no AI provider is running or configured, the console transparently degrades to `DETERMINISTIC_ONLY` while preserving all Cardano Plutus V3 boundaries.
 
 ### 3. Launch the Console with One Command
 
@@ -144,7 +157,7 @@ ai-financial-firewall/
 - **Authorized Networks:** Cardano **Preprod** (`network_magic = 1`, `network_id = 0`) and local **Yaci DevKit**. Mainnet and Preview are strictly rejected by `validateNetworkGate()` and the CIP-30 adapter (`QA006-04`: legacy scaffold references to Preview/Demeter are superseded by Koios/Blockfrost Preprod + Yaci local Devnet; Demeter is NOT required).
 - **CIP-30 Preview vs Preprod Disambiguation:** Because CIP-30 `getNetworkId()` returns `0` for both Preview and Preprod, the frontend reconciles connected wallet UTxOs against the configured Preprod provider and blocks signing on mismatch or stale UTxOs (`RUN006-OBS-LACE-001`).
 - **Collateral Requirement (`QA006-01`):** Plutus V3 transactions require a dedicated pure-ADA collateral UTxO (`>= 5 tADA`, recommended `10 tADA`) separated from operational UTxOs. The collateral safety guard isolates collateral automatically and blocks unsafe builds.
-- **Testnet MVP Notice:** `@contracts-library/meshjs` is pre-release (`0.2.0`), AI Risk Sentinel is planned for `RUN008`, and property-based fuzzing is planned for `RUN009`.
+- **Testnet MVP Notice:** `@contracts-library/meshjs` is pre-release (`0.2.0`), AI Risk Sentinel is strictly advisory (`INV10`), manual Chrome Lace popup decline (`FC029`) remains human-verified, and property-based fuzzing is planned for `RUN009`.
 
 ## Technical Documentation
 

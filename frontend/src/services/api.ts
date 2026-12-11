@@ -5,6 +5,8 @@ import type {
   NetworkStatusData,
   PublicSettingsManifest,
   PublicVaultManifest,
+  RiskAssessmentResult,
+  SentinelHealthStatus,
   WalletReconcileResult,
 } from "../domain/types";
 
@@ -105,6 +107,10 @@ export interface PreflightRequest {
   recoveryDestination?: string;
   paused?: boolean;
   applyDelayMs?: number;
+  connectedAuthority?: string;
+  initiatorKeyHash?: string;
+  skipAi?: boolean;
+  untrustedMemo?: string;
 }
 
 export interface PreflightApiResponse {
@@ -125,6 +131,7 @@ export interface PreflightApiResponse {
   pendingSettingsManifest?: PublicSettingsManifest;
   applyAfter?: number;
   settingsOwnershipModel?: "OWN_SETTINGS" | "SHARED_SETTINGS";
+  riskAssessment?: RiskAssessmentResult;
   evaluation?: {
     kind: "PLUTUS_V3_REAL" | "OFFCHAIN_PREFLIGHT";
     passed: boolean;
@@ -217,4 +224,100 @@ export async function queryTxStatus(txHash: string): Promise<{
   blockHeight?: number | null;
 }> {
   return fetchJsonWithTimeout(`/api/tx/status/${encodeURIComponent(txHash)}`);
+}
+
+// ---------------------------------------------------------------------------
+// RUN008 — AI Risk Sentinel API (Strictly Read-Only, Advisory, Server-Side)
+// ---------------------------------------------------------------------------
+export async function fetchSentinelHealth(): Promise<SentinelHealthStatus> {
+  return fetchJsonWithTimeout<SentinelHealthStatus>("/api/sentinel/health");
+}
+
+export interface SentinelHistoryPayload {
+  ok: boolean;
+  health: SentinelHealthStatus;
+  assessments: RiskAssessmentResult[];
+  scenarios: Array<{
+    id: "SCENARIO_A" | "SCENARIO_B" | "SCENARIO_C" | "SCENARIO_D";
+    title: string;
+    subtitle: string;
+    provenance: "SYNTHETIC_SCENARIO";
+    narrative: string;
+  }>;
+  vaultHistoryCount: number;
+  rejectedAttemptsCount: number;
+}
+
+export async function fetchSentinelHistory(vaultPolicyId?: string): Promise<SentinelHistoryPayload> {
+  const qs = vaultPolicyId ? `?vaultPolicyId=${encodeURIComponent(vaultPolicyId)}` : "";
+  return fetchJsonWithTimeout<SentinelHistoryPayload>(`/api/sentinel/history${qs}`);
+}
+
+export async function requestSentinelAssess(payload: {
+  vaultPolicyId: string;
+  authorizationEpoch: string;
+  operation: "spend" | "deposit" | "renew_budget" | "recover";
+  requestedAmountLovelace: string;
+  remainingMaobLovelace: string;
+  initialMaobLovelace?: string;
+  vaultCapitalLovelace: string;
+  recipientAddress?: string;
+  initiatorKeyHash?: string;
+  connectedAuthority?: string;
+  requiredAuthority?: string;
+  settingsPaused?: boolean | null;
+  vaultUtxoRef?: string | null;
+  txBodyHash?: string | null;
+  preflightId?: string | null;
+  reviewState?: string;
+  evaluationPassed?: boolean;
+  evaluationMessage?: string;
+  staleUtxoDetected?: boolean;
+  networkMismatchDetected?: boolean;
+  providerInconsistent?: boolean;
+  untrustedMemo?: string;
+  skipAi?: boolean;
+}): Promise<{ ok: boolean; assessment: RiskAssessmentResult }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 35_000);
+  try {
+    const resp = await fetch("/api/sentinel/assess", {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = (await resp.json()) as { ok: boolean; assessment: RiskAssessmentResult; error?: string };
+    if (!resp.ok) throw new Error(data.error ?? `Sentinel API HTTP ${resp.status}`);
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function runSentinelScenario(params: {
+  scenarioId: "SCENARIO_A" | "SCENARIO_B" | "SCENARIO_C" | "SCENARIO_D";
+  vaultPolicyId?: string;
+  skipAi?: boolean;
+}): Promise<{ ok: boolean; scenarioId: string; assessment: RiskAssessmentResult }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 35_000);
+  try {
+    const resp = await fetch("/api/sentinel/scenario", {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(params),
+    });
+    const data = (await resp.json()) as {
+      ok: boolean;
+      scenarioId: string;
+      assessment: RiskAssessmentResult;
+      error?: string;
+    };
+    if (!resp.ok) throw new Error(data.error ?? `Scenario API HTTP ${resp.status}`);
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
 }

@@ -4,12 +4,13 @@ import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
-const EVIDENCE_ROOT = "/home/pabme/devex-hackathon-2026/evidence/run007";
+const EVIDENCE_ROOT =
+  process.env.PLAYWRIGHT_EVIDENCE_DIR ?? "/home/pabme/devex-hackathon-2026/evidence/run008";
 const DESKTOP_SHOTS = path.join(EVIDENCE_ROOT, "screenshots/desktop");
 const TABLET_SHOTS = path.join(EVIDENCE_ROOT, "screenshots/tablet");
 const MOBILE_SHOTS = path.join(EVIDENCE_ROOT, "screenshots/mobile");
-const A11Y_OUT = path.join(EVIDENCE_ROOT, "playwright/axe_report.json");
-const RESP_OUT = path.join(EVIDENCE_ROOT, "playwright/responsive_report.json");
+const A11Y_OUT = path.join(EVIDENCE_ROOT, "logs/axe_report.json");
+const RESP_OUT = path.join(EVIDENCE_ROOT, "logs/responsive_report.json");
 
 for (const dir of [DESKTOP_SHOTS, TABLET_SHOTS, MOBILE_SHOTS, path.dirname(A11Y_OUT)]) {
   fs.mkdirSync(dir, { recursive: true });
@@ -68,6 +69,7 @@ test.describe("RUN007 Real Browser E2E, Visual QA, Responsive & Accessibility", 
   test("FE007–FE018 & Core Views: Live Preprod Overview, Simulator, Audit, Sentinel & About", async ({
     page,
   }) => {
+    test.setTimeout(120_000);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
 
@@ -122,20 +124,22 @@ test.describe("RUN007 Real Browser E2E, Visual QA, Responsive & Accessibility", 
     await page.screenshot({ path: path.join(DESKTOP_SHOTS, "05_spend_form.png") });
     await runAxe(page, "operations");
 
-    // Spend > MAOB -> Rejected Review Modal (FE033 / Screenshot 07)
+    // Spend > MAOB -> Rejected Review Modal with Integrated AI Risk Sentinel (FE033 / AI042)
     await page.getByTestId("spend-amount-input").fill("150");
     await page.getByTestId("spend-preflight-btn").click();
-    await expect(page.getByTestId("tx-review-modal")).toBeVisible();
+    await expect(page.getByTestId("tx-review-modal")).toBeVisible({ timeout: 40_000 });
     await expect(page.getByTestId("tx-review-state")).toContainText("INSUFFICIENT BUDGET");
+    await expect(page.getByTestId("tx-review-risk-panel")).toBeVisible();
+    await expect(page.getByTestId("tx-risk-severity")).toContainText("CRITICAL");
     await expect(page.getByTestId("confirm-sign-btn")).toBeDisabled();
-    // Screenshot 07: Operation Rejected
+    // Screenshot 07: Operation Rejected with AI Risk Sentinel
     await page.screenshot({ path: path.join(DESKTOP_SHOTS, "07_rejected_operation.png") });
     await page.getByRole("button", { name: "Cancel" }).click();
 
     // Spend within MAOB (valid amount, read-only -> INVALID AUTHORITY review modal)
     await page.getByTestId("spend-amount-input").fill("25");
     await page.getByTestId("spend-preflight-btn").click();
-    await expect(page.getByTestId("tx-review-modal")).toBeVisible();
+    await expect(page.getByTestId("tx-review-modal")).toBeVisible({ timeout: 40_000 });
     // Screenshot 06: Transaction Review
     await page.screenshot({ path: path.join(DESKTOP_SHOTS, "06_transaction_review.png") });
     await page.getByRole("button", { name: "Cancel" }).click();
@@ -174,12 +178,15 @@ test.describe("RUN007 Real Browser E2E, Visual QA, Responsive & Accessibility", 
     await page.screenshot({ path: path.join(DESKTOP_SHOTS, "13_business_overview.png"), fullPage: true });
     await runAxe(page, "about");
 
-    // AI Risk Sentinel P1 (RUN007-F12 / Screenshot 14)
+    // AI Risk Sentinel Functional Dashboard (RUN008 / AI049)
     await page.getByTestId("nav-sentinel").click();
-    await expect(page.getByTestId("sentinel-pending-banner")).toContainText(
-      "AI Risk Sentinel — Integration planned for RUN008",
-    );
-    await page.screenshot({ path: path.join(DESKTOP_SHOTS, "14_risk_sentinel_pending.png"), fullPage: true });
+    await expect(page.getByTestId("sentinel-provider-health-card")).toBeVisible();
+    await expect(page.getByTestId("sentinel-scenarios-panel")).toBeVisible();
+    await expect(page.getByTestId("sentinel-non-authority-card")).toBeVisible();
+    await page.getByTestId("run-scenario-SCENARIO_B").click();
+    await expect(page.getByTestId("sentinel-current-assessment")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("sentinel-signals-table")).toBeVisible();
+    await page.screenshot({ path: path.join(DESKTOP_SHOTS, "14_risk_sentinel_dashboard.png"), fullPage: true });
     await runAxe(page, "sentinel");
   });
 

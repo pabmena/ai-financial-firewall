@@ -20,6 +20,7 @@ import type {
   NetworkStatusData,
   PublicSettingsManifest,
   PublicVaultManifest,
+  RiskAssessmentResult,
   TransactionReviewPayload,
   WalletSession,
 } from "./domain/types";
@@ -69,6 +70,7 @@ export const App: React.FC = () => {
   const [walletModalOpen, setWalletModalOpen] = useState(false);
 
   const [reviewPayload, setReviewPayload] = useState<TransactionReviewPayload | null>(null);
+  const [latestRiskAssessment, setLatestRiskAssessment] = useState<RiskAssessmentResult | null>(null);
   const [isSigning, setIsSigning] = useState(false);
   const [lifecycleHistory, setLifecycleHistory] = useState<LifecycleRecord[]>([]);
 
@@ -226,6 +228,9 @@ export const App: React.FC = () => {
 
   function handleOpenReview(review: TransactionReviewPayload) {
     setReviewPayload(review);
+    if (review.riskAssessment) {
+      setLatestRiskAssessment(review.riskAssessment);
+    }
     const stage = review.reviewState === "READY_FOR_SIGNATURE" ? "Preflight" : "Rejected";
     const detail =
       review.reviewState === "READY_FOR_SIGNATURE"
@@ -495,7 +500,8 @@ export const App: React.FC = () => {
         {allInstances.length > 0 &&
           (activeSection === "overview" ||
             activeSection === "operations" ||
-            activeSection === "policies") && (
+            activeSection === "policies" ||
+            activeSection === "sentinel") && (
             <InstanceSelectorBar
               instances={allInstances}
               activeInstanceId={activeInstanceId}
@@ -543,7 +549,14 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeSection === "sentinel" && <RiskSentinelView />}
+        {activeSection === "sentinel" && (
+          <RiskSentinelView
+            liveData={liveData}
+            activeInstance={activeInstance}
+            wallet={wallet}
+            latestTxAssessment={latestRiskAssessment}
+          />
+        )}
 
         {activeSection === "audit" && (
           <AuditView liveData={liveData} manifests={manifests} />
