@@ -142,6 +142,7 @@ export const RiskSentinelView: React.FC<RiskSentinelViewProps> = ({
         networkMismatchDetected: Boolean(wallet.mainnetBlocked || wallet.networkMismatchReason),
         providerInconsistent: !liveData.demoVault.manifestVerification.ok,
         untrustedMemo: evalMemo.trim() || undefined,
+        verifyOnChain: true,
       });
       setCurrentAssessment(res.assessment);
       await refreshSentinel();
@@ -581,7 +582,7 @@ export const RiskSentinelView: React.FC<RiskSentinelViewProps> = ({
                       {f.baselineThreshold}
                     </td>
                     <td className="mono" style={{ fontSize: "0.78rem" }}>
-                      {f.dataSource ?? "ON_CHAIN_CONFIRMED"}
+                      {f.dataSource ?? currentAssessment.provenance.primarySource ?? "UNVERIFIED"}
                     </td>
                     <td className="mono" style={{ fontSize: "0.78rem" }}>
                       {f.confidence ?? "HIGH"}

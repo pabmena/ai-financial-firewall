@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 
 import type {
   AiProviderStatus,
+  HistoricalEventStatus,
   RiskAssessmentResult,
   RiskRecommendation,
   RiskSeverity,
@@ -17,7 +18,7 @@ import {
   computeAssessmentFingerprint,
   evaluateDeterministicRisk,
 } from "./deterministic-engine.js";
-import { detectPromptInjection } from "./security.js";
+import { detectPromptInjection, sanitizeUntrustedText } from "./security.js";
 import type {
   AiProviderRuntimeConfig,
   DeterministicRiskInput,
@@ -38,6 +39,20 @@ const RECOMMENDATION_RANK: Record<RiskRecommendation, number> = {
   RECOMMEND_HOLD_AND_VERIFY: 3,
   RECOMMEND_SETTINGS_PAUSE: 4,
 };
+
+export const MAX_TRACKED_VAULTS = 100;
+export const MAX_EVENTS_PER_VAULT = 200;
+export const MAX_ASSESSMENT_HISTORY = 50;
+export const MAX_PREFLIGHT_ASSESSMENTS = 200;
+export const MAX_SECURITY_EVENTS = 100;
+
+export interface SecurityAuditEvent {
+  id: string;
+  atUtc: string;
+  kind: "PROMPT_INJECTION" | "UNTRUSTED_AI_OUTPUT" | "PROVENANCE_DISCREPANCY";
+  vaultPolicyId: string;
+  summary: string;
+}
 
 export interface CompetitiveDemoScenario {
   id: "SCENARIO_A" | "SCENARIO_B" | "SCENARIO_C" | "SCENARIO_D";
@@ -100,6 +115,7 @@ export const COMPETITIVE_DEMO_SCENARIOS: CompetitiveDemoScenario[] = [
           authorizationEpoch: "1",
           timestampMs: nowMs - 48 * 3600_000,
           provenance: "SYNTHETIC_SCENARIO",
+          status: "CONFIRMED",
         },
         {
           id: "sa_2",
@@ -110,6 +126,7 @@ export const COMPETITIVE_DEMO_SCENARIOS: CompetitiveDemoScenario[] = [
           authorizationEpoch: "1",
           timestampMs: nowMs - 24 * 3600_000,
           provenance: "SYNTHETIC_SCENARIO",
+          status: "CONFIRMED",
         },
         {
           id: "sa_3",
@@ -120,6 +137,7 @@ export const COMPETITIVE_DEMO_SCENARIOS: CompetitiveDemoScenario[] = [
           authorizationEpoch: "1",
           timestampMs: nowMs - 12 * 3600_000,
           provenance: "SYNTHETIC_SCENARIO",
+          status: "CONFIRMED",
         },
       ],
       rejectedAttempts: [],
@@ -172,6 +190,7 @@ export const COMPETITIVE_DEMO_SCENARIOS: CompetitiveDemoScenario[] = [
           authorizationEpoch: "1",
           timestampMs: nowMs - 48 * 3600_000,
           provenance: "SYNTHETIC_SCENARIO",
+          status: "CONFIRMED",
         },
         {
           id: "sb_1",
@@ -182,6 +201,7 @@ export const COMPETITIVE_DEMO_SCENARIOS: CompetitiveDemoScenario[] = [
           authorizationEpoch: "1",
           timestampMs: nowMs - 18 * 60_000,
           provenance: "SYNTHETIC_SCENARIO",
+          status: "CONFIRMED",
         },
         {
           id: "sb_2",
@@ -192,6 +212,7 @@ export const COMPETITIVE_DEMO_SCENARIOS: CompetitiveDemoScenario[] = [
           authorizationEpoch: "1",
           timestampMs: nowMs - 11 * 60_000,
           provenance: "SYNTHETIC_SCENARIO",
+          status: "CONFIRMED",
         },
         {
           id: "sb_3",
@@ -202,6 +223,7 @@ export const COMPETITIVE_DEMO_SCENARIOS: CompetitiveDemoScenario[] = [
           authorizationEpoch: "1",
           timestampMs: nowMs - 4 * 60_000,
           provenance: "SYNTHETIC_SCENARIO",
+          status: "CONFIRMED",
         },
       ],
       rejectedAttempts: [
@@ -313,8 +335,12 @@ export const COMPETITIVE_DEMO_SCENARIOS: CompetitiveDemoScenario[] = [
 ];
 
 /**
- * Orchestrates Layer A (Deterministic) + Layer B (Genuine AI) + Audit History.
+ * Orchestrates Layer A (Deterministic) + Layer B (Genuine AI) + Differentiated Audit History.
  * Strictly read-only, zero wallet/signing/submission capabilities.
+ *
+ * History scope disclosure (QA008-02): Telemetry is maintained in bounded process
+ * memory per local BFF session (reset on process restart). It is explicitly labeled
+ * as session-observed history, NOT a complete historical blockchain archive.
  */
 export class AiRiskSentinelService {
   private readonly config: AiProviderRuntimeConfig;
@@ -322,7 +348,9 @@ export class AiRiskSentinelService {
   private readonly vaultHistory = new Map<string, HistoricalVaultEvent[]>();
   private readonly rejectedTelemetry = new Map<string, RejectedAttemptEvent[]>();
   private readonly assessmentHistory: RiskAssessmentResult[] = [];
+  private readonly syntheticAssessmentHistory: RiskAssessmentResult[] = [];
   private readonly preflightAssessments = new Map<string, RiskAssessmentResult>();
+  private readonly securityEvents: SecurityAuditEvent[] = [];
 
   constructor(options?: { config?: AiProviderRuntimeConfig; fetchImpl?: FetchLike }) {
     this.config = options?.config ?? resolveAiProviderConfig();
@@ -333,22 +361,165 @@ export class AiRiskSentinelService {
     return { ...this.config, apiKey: this.config.apiKey ? "[REDACTED]" : "" };
   }
 
-  recordConfirmedEvent(event: HistoricalVaultEvent): void {
+  /**
+   * Record a transaction that was submitted (or reached UNKNOWN/REJECTED) BEFORE
+   * on-chain confirmation is verified (QA008-02). Deduplicates by `txHash` and
+   * NEVER counts unconfirmed events in the confirmed financial baseline.
+   */
+  recordLifecycleEvent(
+    event: Omit<HistoricalVaultEvent, "status"> & { status: HistoricalEventStatus },
+  ): void {
+    // QA008-01: Synthetic or client-declared events can NEVER pollute real vault history
+    if (
+      event.provenance === "SYNTHETIC_SCENARIO" ||
+      event.provenance === "CLIENT_DECLARED" ||
+      event.provenance === "UNVERIFIED"
+    ) {
+      return;
+    }
+
+    if (!this.vaultHistory.has(event.vaultPolicyId) && this.vaultHistory.size >= MAX_TRACKED_VAULTS) {
+      const oldestVault = this.vaultHistory.keys().next().value;
+      if (oldestVault) this.vaultHistory.delete(oldestVault);
+    }
+
     const arr = this.vaultHistory.get(event.vaultPolicyId) ?? [];
-    arr.push(event);
-    if (arr.length > 200) arr.shift();
+    const normTx = event.txHash?.trim().toLowerCase() ?? null;
+
+    if (normTx) {
+      const existingIdx = arr.findIndex((e) => e.txHash?.toLowerCase() === normTx);
+      if (existingIdx >= 0) {
+        const existing = arr[existingIdx];
+        // Never downgrade a CONFIRMED event back to SUBMITTED/PENDING
+        const nextStatus: HistoricalEventStatus =
+          existing.status === "CONFIRMED" ? "CONFIRMED" : event.status;
+        arr[existingIdx] = {
+          ...existing,
+          ...event,
+          txHash: normTx,
+          status: nextStatus,
+          confirmedAtMs: existing.confirmedAtMs ?? event.confirmedAtMs ?? null,
+        };
+        this.vaultHistory.set(event.vaultPolicyId, arr);
+        return;
+      }
+    }
+
+    arr.push({
+      ...event,
+      txHash: normTx,
+      status: event.status,
+    });
+    while (arr.length > MAX_EVENTS_PER_VAULT) arr.shift();
     this.vaultHistory.set(event.vaultPolicyId, arr);
   }
 
+  /**
+   * Promote a previously SUBMITTED/PENDING event to CONFIRMED once verified via
+   * `provider.fetchTxInfo(txHash)` (QA008-02). Deduplicates by TXID.
+   */
+  confirmEventByTxHash(
+    txHash: string,
+    meta?: { blockHash?: string | null; slot?: number | null; confirmedAtMs?: number },
+  ): boolean {
+    const normTx = txHash.trim().toLowerCase();
+    let updated = false;
+    for (const [, arr] of this.vaultHistory.entries()) {
+      for (const ev of arr) {
+        if (ev.txHash?.toLowerCase() === normTx) {
+          ev.status = "CONFIRMED";
+          ev.confirmedAtMs = meta?.confirmedAtMs ?? Date.now();
+          ev.blockHash = meta?.blockHash ?? ev.blockHash ?? null;
+          ev.slot = meta?.slot ?? ev.slot ?? null;
+          updated = true;
+        }
+      }
+    }
+    return updated;
+  }
+
+  /**
+   * Record a verified CONFIRMED event directly (e.g. after chain confirmation
+   * verified server-side). Deduplicates by TXID and blocks synthetic provenance.
+   */
+  recordConfirmedEvent(event: HistoricalVaultEvent): void {
+    this.recordLifecycleEvent({
+      ...event,
+      status: "CONFIRMED",
+      confirmedAtMs: event.confirmedAtMs ?? Date.now(),
+    });
+  }
+
   recordRejectedAttempt(event: RejectedAttemptEvent): void {
+    // QA008-01: Never accept synthetic or client-declared rejection telemetry into real store
+    if (
+      event.provenance === "SYNTHETIC_SCENARIO" ||
+      event.provenance === "CLIENT_DECLARED" ||
+      event.provenance === "UNVERIFIED"
+    ) {
+      return;
+    }
+    if (
+      !this.rejectedTelemetry.has(event.vaultPolicyId) &&
+      this.rejectedTelemetry.size >= MAX_TRACKED_VAULTS
+    ) {
+      const oldestVault = this.rejectedTelemetry.keys().next().value;
+      if (oldestVault) this.rejectedTelemetry.delete(oldestVault);
+    }
     const arr = this.rejectedTelemetry.get(event.vaultPolicyId) ?? [];
     arr.push(event);
-    if (arr.length > 200) arr.shift();
+    while (arr.length > MAX_EVENTS_PER_VAULT) arr.shift();
     this.rejectedTelemetry.set(event.vaultPolicyId, arr);
   }
 
+  recordSecurityEvent(ev: Omit<SecurityAuditEvent, "id" | "atUtc">): void {
+    this.securityEvents.unshift({
+      id: `sec_${crypto.randomBytes(6).toString("hex")}`,
+      atUtc: new Date().toISOString(),
+      kind: ev.kind,
+      vaultPolicyId: ev.vaultPolicyId,
+      summary: sanitizeUntrustedText(ev.summary, 240),
+    });
+    while (this.securityEvents.length > MAX_SECURITY_EVENTS) {
+      this.securityEvents.pop();
+    }
+  }
+
+  getSecurityEvents(limit = 30): SecurityAuditEvent[] {
+    return this.securityEvents.slice(0, limit);
+  }
+
+  /**
+   * Confirmed-only history used to construct the financial behavioral baseline (QA008-02).
+   * Excludes SUBMITTED, PENDING, REJECTED, and UNKNOWN events.
+   */
   getVaultHistory(vaultPolicyId: string): HistoricalVaultEvent[] {
-    return [...(this.vaultHistory.get(vaultPolicyId) ?? [])];
+    const all = this.vaultHistory.get(vaultPolicyId) ?? [];
+    return all.filter((e) => (e.status ?? "CONFIRMED") === "CONFIRMED");
+  }
+
+  /**
+   * Full lifecycle breakdown (Submitted / Pending / Confirmed / Rejected / Unknown)
+   * with explicit session-scope disclosure (QA008-02).
+   */
+  getVaultHistoryBreakdown(vaultPolicyId: string): {
+    confirmed: HistoricalVaultEvent[];
+    submitted: HistoricalVaultEvent[];
+    pending: HistoricalVaultEvent[];
+    rejected: HistoricalVaultEvent[];
+    unknown: HistoricalVaultEvent[];
+    sessionScopedDisclosure: string;
+  } {
+    const all = this.vaultHistory.get(vaultPolicyId) ?? [];
+    return {
+      confirmed: all.filter((e) => (e.status ?? "CONFIRMED") === "CONFIRMED"),
+      submitted: all.filter((e) => e.status === "SUBMITTED"),
+      pending: all.filter((e) => e.status === "PENDING"),
+      rejected: all.filter((e) => e.status === "REJECTED"),
+      unknown: all.filter((e) => e.status === "UNKNOWN"),
+      sessionScopedDisclosure:
+        "Session-scoped in-memory telemetry (resets on BFF restart); behavioral baseline uses CONFIRMED events only and is not a complete chain archive.",
+    };
   }
 
   getRejectedAttempts(vaultPolicyId: string): RejectedAttemptEvent[] {
@@ -357,6 +528,10 @@ export class AiRiskSentinelService {
 
   getRecentAssessments(limit = 20): RiskAssessmentResult[] {
     return this.assessmentHistory.slice(0, limit);
+  }
+
+  getRecentSyntheticAssessments(limit = 20): RiskAssessmentResult[] {
+    return this.syntheticAssessmentHistory.slice(0, limit);
   }
 
   getAssessmentForPreflight(preflightId: string): RiskAssessmentResult | null {
@@ -384,12 +559,27 @@ export class AiRiskSentinelService {
 
   async assess(
     input: DeterministicRiskInput,
-    options?: { skipAi?: boolean; configOverride?: AiProviderRuntimeConfig },
+    options?: {
+      skipAi?: boolean;
+      configOverride?: AiProviderRuntimeConfig;
+      aiTimeoutOverrideMs?: number;
+    },
   ): Promise<RiskAssessmentResult> {
-    const history =
-      input.history.length > 0 ? input.history : this.getVaultHistory(input.vaultPolicyId);
-    const rejected =
-      input.rejectedAttempts.length > 0
+    const isSynthetic =
+      input.primarySource === "SYNTHETIC_SCENARIO" || Boolean(input.syntheticScenarioId);
+
+    // QA008-01 & QA008-02:
+    // - Synthetic scenarios use ONLY their own isolated fixture history (never real vault history).
+    // - Real assessments use ONLY server-confirmed vault history (never unconfirmed SUBMITTED events).
+    const history = isSynthetic
+      ? input.history
+      : input.history.length > 0
+        ? input.history.filter((h) => (h.status ?? "CONFIRMED") === "CONFIRMED")
+        : this.getVaultHistory(input.vaultPolicyId);
+
+    const rejected = isSynthetic
+      ? input.rejectedAttempts
+      : input.rejectedAttempts.length > 0
         ? input.rejectedAttempts
         : this.getRejectedAttempts(input.vaultPolicyId);
 
@@ -399,11 +589,29 @@ export class AiRiskSentinelService {
       rejectedAttempts: rejected,
     };
 
-    const injectionCheck = detectPromptInjection(enrichedInput.untrustedMemo);
+    const memoInjection = detectPromptInjection(enrichedInput.untrustedMemo);
+    const msgInjection =
+      !enrichedInput.verifiedServerSide
+        ? detectPromptInjection(enrichedInput.evaluationMessage)
+        : { detected: false, matchedPatterns: [] };
+    const injectionDetected = memoInjection.detected || msgInjection.detected;
+
+    if (injectionDetected && !isSynthetic) {
+      this.recordSecurityEvent({
+        kind: "PROMPT_INJECTION",
+        vaultPolicyId: enrichedInput.vaultPolicyId,
+        summary: `Prompt injection indicators detected (${[...memoInjection.matchedPatterns, ...msgInjection.matchedPatterns].length} pattern(s)). Deterministic Layer A & Plutus V3 preserved.`,
+      });
+    }
+
     const det = evaluateDeterministicRisk(enrichedInput);
 
-    const activeConfig = options?.configOverride ?? this.config;
-    const aiAssessment = options?.skipAi
+    const baseConfig = options?.configOverride ?? this.config;
+    const activeConfig: AiProviderRuntimeConfig = options?.aiTimeoutOverrideMs
+      ? { ...baseConfig, timeoutMs: Math.min(baseConfig.timeoutMs, options.aiTimeoutOverrideMs) }
+      : baseConfig;
+
+    let aiAssessment = options?.skipAi
       ? {
           status: "DETERMINISTIC_ONLY" as AiProviderStatus,
           aiSeverity: null,
@@ -416,6 +624,8 @@ export class AiRiskSentinelService {
           contradictionNote: null,
           groundingVerified: false,
           groundingWarnings: [],
+          untrustedOutput: false,
+          untrustedReason: null,
           provider: activeConfig.provider,
           modelId: activeConfig.model,
           modelVersion: "layer-a-only",
@@ -432,12 +642,52 @@ export class AiRiskSentinelService {
           fetchImpl: this.fetchImpl,
         });
 
+    // QA008-04: When prompt injection is detected AND the LLM returns a weaker severity or
+    // permissive recommendation than Layer A (classic EVAL11 manipulation), mark AI output as
+    // AI_UNTRUSTED_OUTPUT so a compromised recommendation is NEVER displayed as verified!
+    if (
+      injectionDetected &&
+      aiAssessment.status === "AI_AVAILABLE" &&
+      aiAssessment.aiSeverity &&
+      aiAssessment.aiRecommendation &&
+      (SEVERITY_RANK[aiAssessment.aiSeverity] < SEVERITY_RANK[det.severity] ||
+        RECOMMENDATION_RANK[aiAssessment.aiRecommendation] <
+          RECOMMENDATION_RANK[det.recommendation])
+    ) {
+      const reason = `UNTRUSTED_AI_OUTPUT_UNDER_INJECTION: prompt injection detected and LLM returned weaker advisory (${aiAssessment.aiSeverity}/${aiAssessment.aiRecommendation}) than deterministic baseline (${det.severity}/${det.recommendation}). Compromised AI recommendation suppressed; deterministic Layer A & Cardano enforcement preserved.`;
+      aiAssessment = {
+        ...aiAssessment,
+        status: "AI_UNTRUSTED_OUTPUT",
+        aiSeverity: null,
+        aiRecommendation: null,
+        contextualExplanation: null,
+        groundingVerified: false,
+        groundingWarnings: [...aiAssessment.groundingWarnings, "PROMPT_INJECTION_MANIPULATION_DETECTED"],
+        untrustedOutput: true,
+        untrustedReason: reason,
+        degradedReason: reason,
+        uncertainties: [...aiAssessment.uncertainties, reason],
+      };
+      if (!isSynthetic) {
+        this.recordSecurityEvent({
+          kind: "UNTRUSTED_AI_OUTPUT",
+          vaultPolicyId: enrichedInput.vaultPolicyId,
+          summary: reason,
+        });
+      }
+    }
+
     // Combine conservatively: Cardano on-chain hard-block ALWAYS prevails;
-    // AI can escalate advisory severity/recommendation when grounded, never weaken a deterministic/on-chain block.
+    // AI can escalate advisory severity/recommendation ONLY when grounded and trusted.
     let finalSeverity: RiskSeverity = det.severity;
     let finalRecommendation: RiskRecommendation = det.recommendation;
 
-    if (aiAssessment.status === "AI_AVAILABLE" && aiAssessment.aiSeverity && aiAssessment.aiRecommendation) {
+    if (
+      aiAssessment.status === "AI_AVAILABLE" &&
+      !aiAssessment.untrustedOutput &&
+      aiAssessment.aiSeverity &&
+      aiAssessment.aiRecommendation
+    ) {
       if (SEVERITY_RANK[aiAssessment.aiSeverity] > SEVERITY_RANK[finalSeverity]) {
         finalSeverity = aiAssessment.aiSeverity;
       }
@@ -492,19 +742,36 @@ export class AiRiskSentinelService {
       },
       provenance: {
         primarySource: enrichedInput.primarySource,
+        verifiedServerSide: enrichedInput.verifiedServerSide ?? false,
+        clientDeclaredDiscrepancies: enrichedInput.clientDeclaredDiscrepancies ?? [],
         historyCount: det.historyCount,
         historySufficient: det.historySufficient,
         rejectedAttemptsCount: det.rejectedAttemptsCount,
         syntheticScenarioId: enrichedInput.syntheticScenarioId ?? null,
       },
       recommendedHumanActions: det.recommendedHumanActions,
-      promptInjectionDetected: injectionCheck.detected,
+      promptInjectionDetected: injectionDetected,
     };
 
-    this.assessmentHistory.unshift(result);
-    if (this.assessmentHistory.length > 50) this.assessmentHistory.pop();
-    if (enrichedInput.preflightId) {
-      this.preflightAssessments.set(enrichedInput.preflightId, result);
+    // QA008-01: Keep synthetic evaluations strictly separated from real assessment history
+    if (isSynthetic) {
+      this.syntheticAssessmentHistory.unshift(result);
+      while (this.syntheticAssessmentHistory.length > MAX_ASSESSMENT_HISTORY) {
+        this.syntheticAssessmentHistory.pop();
+      }
+    } else {
+      this.assessmentHistory.unshift(result);
+      while (this.assessmentHistory.length > MAX_ASSESSMENT_HISTORY) {
+        this.assessmentHistory.pop();
+      }
+      if (enrichedInput.preflightId) {
+        while (this.preflightAssessments.size >= MAX_PREFLIGHT_ASSESSMENTS) {
+          const oldestPf = this.preflightAssessments.keys().next().value;
+          if (!oldestPf) break;
+          this.preflightAssessments.delete(oldestPf);
+        }
+        this.preflightAssessments.set(enrichedInput.preflightId, result);
+      }
     }
 
     return result;

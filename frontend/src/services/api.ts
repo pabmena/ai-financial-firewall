@@ -277,6 +277,7 @@ export async function requestSentinelAssess(payload: {
   providerInconsistent?: boolean;
   untrustedMemo?: string;
   skipAi?: boolean;
+  verifyOnChain?: boolean;
 }): Promise<{ ok: boolean; assessment: RiskAssessmentResult }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 35_000);

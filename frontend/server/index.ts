@@ -249,12 +249,11 @@ export function createApp(options: CreateAppOptions = {}) {
   const preflightStore = new PreflightSessionStore(options.preflightTtlMs);
   const sentinelService = options.sentinelServiceOverride ?? new AiRiskSentinelService();
   let lastLiveVaultPayload: Record<string, unknown> | null = null;
-  let lastLiveVaultFetchedAtMs = Date.now();
   let cachedDevnetNetwork: ServerNetworkInput | null =
     options.customNetworkInput ?? null;
 
   const primaryProvenance: DataProvenance =
-    ACTIVE_NETWORK === "preprod" ? "ON_CHAIN_CONFIRMED" : "DEVNET_LIVE";
+    ACTIVE_NETWORK === "preprod" ? "ON_CHAIN_CONFIRMED" : "DEVNET_CONFIRMED";
 
   function parseRoleFromRequest(
     raw: unknown,
@@ -288,10 +287,20 @@ export function createApp(options: CreateAppOptions = {}) {
     return cachedDevnetNetwork;
   }
 
+  const MAX_RATE_KEYS = 2_000;
   const rateHits = new Map<string, { count: number; resetAt: number }>();
   function rateLimit(req: express.Request, res: express.Response, next: express.NextFunction) {
     const ip = req.ip ?? "127.0.0.1";
     const now = Date.now();
+    if (rateHits.size >= MAX_RATE_KEYS) {
+      for (const [k, v] of rateHits.entries()) {
+        if (v.resetAt < now) rateHits.delete(k);
+      }
+      if (rateHits.size >= MAX_RATE_KEYS) {
+        const oldest = rateHits.keys().next().value;
+        if (oldest) rateHits.delete(oldest);
+      }
+    }
     const entry = rateHits.get(ip);
     if (!entry || entry.resetAt < now) {
       rateHits.set(ip, { count: 1, resetAt: now + 60_000 });
@@ -494,7 +503,6 @@ export function createApp(options: CreateAppOptions = {}) {
       };
 
       lastLiveVaultPayload = payload;
-      lastLiveVaultFetchedAtMs = Date.now();
       return res.type("application/json").send(safeJsonStringify(payload));
     } catch (err) {
       const classified = classifyError(err);
@@ -866,6 +874,12 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultAddress: ref.address,
           vaultUtxoRef: null,
           payerAddress,
+          payerAddresses,
+          walletAccountKeyHash:
+            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+              ? body.initiatorKeyHash.trim().toLowerCase()
+              : null,
+          collateralRef: collateralCheck.selectedCollateralRef,
           built,
           inspection,
           pendingSettingsManifest: pendingSettingsManifest as unknown as Record<string, unknown>,
@@ -912,6 +926,15 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultAddress: activeSettingsManifest.scriptAddress,
           vaultUtxoRef: null,
           payerAddress,
+          payerAddresses,
+          walletAccountKeyHash:
+            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+              ? body.initiatorKeyHash.trim().toLowerCase()
+              : null,
+          collateralRef: collateralCheck.selectedCollateralRef,
+          settingsAddress: activeSettingsManifest.scriptAddress,
+          settingsPolicyId: activeSettingsManifest.policyId,
+          settingsTokenNameHex: activeSettingsManifest.tokenNameHex,
           built,
           inspection,
         });
@@ -977,6 +1000,15 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultAddress: activeSettingsManifest.scriptAddress,
           vaultUtxoRef: null,
           payerAddress,
+          payerAddresses,
+          walletAccountKeyHash:
+            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+              ? body.initiatorKeyHash.trim().toLowerCase()
+              : null,
+          collateralRef: collateralCheck.selectedCollateralRef,
+          settingsAddress: activeSettingsManifest.scriptAddress,
+          settingsPolicyId: activeSettingsManifest.policyId,
+          settingsTokenNameHex: activeSettingsManifest.tokenNameHex,
           built,
           inspection,
         });
@@ -1096,8 +1128,15 @@ export function createApp(options: CreateAppOptions = {}) {
           operation,
           network: ACTIVE_NETWORK,
           vaultAddress: scripts.vaultAddress,
+          vaultPolicyId: scripts.policyId,
           vaultUtxoRef: null,
           payerAddress,
+          payerAddresses,
+          walletAccountKeyHash:
+            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+              ? body.initiatorKeyHash.trim().toLowerCase()
+              : null,
+          collateralRef: collateralCheck.selectedCollateralRef,
           built,
           inspection,
           pendingVaultManifest: pendingVaultManifest as unknown as Record<string, unknown>,
@@ -1212,21 +1251,22 @@ export function createApp(options: CreateAppOptions = {}) {
               staleUtxoDetected: false,
               networkMismatchDetected: false,
               providerInconsistent: false,
-              history: [],
-              rejectedAttempts: [],
-              untrustedMemo,
-            },
-            { skipAi },
-          );
-          return res.status(400).type("application/json").send(
-            safeJsonStringify({
-              ok: false,
-              reviewState: "PROTOCOL_PAUSED",
-              category: "VALIDATOR_PHASE2",
-              error: "Protocol Settings pause_protocol is TRUE. Ordinary Spend is blocked on-chain.",
-              riskAssessment,
-            }),
-          );
+            history: [],
+            rejectedAttempts: [],
+            untrustedMemo,
+            verifiedServerSide: true,
+          },
+          { skipAi, aiTimeoutOverrideMs: 12_000 },
+        );
+        return res.status(400).type("application/json").send(
+          safeJsonStringify({
+            ok: false,
+            reviewState: "PROTOCOL_PAUSED",
+            category: "VALIDATOR_PHASE2",
+            error: "Protocol Settings pause_protocol is TRUE. Ordinary Spend is blocked on-chain.",
+            riskAssessment,
+          }),
+        );
         }
         if (amountLovelace > snap.datum.remainingBudget) {
           sentinelService.recordRejectedAttempt({
@@ -1269,8 +1309,9 @@ export function createApp(options: CreateAppOptions = {}) {
               history: [],
               rejectedAttempts: [],
               untrustedMemo,
+              verifiedServerSide: true,
             },
-            { skipAi },
+            { skipAi, aiTimeoutOverrideMs: 12_000 },
           );
           return res.status(400).type("application/json").send(
             safeJsonStringify({
@@ -1308,8 +1349,19 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultUtxoRef: snap.utxoRef,
           authorizationEpoch: snap.datum.epoch.toString(),
           amountLovelace: amountLovelace.toString(),
+          remainingMaobLovelace: snap.datum.remainingBudget.toString(),
+          initialMaobLovelace: snap.datum.initialBudget.toString(),
+          vaultCapitalLovelace: snap.capitalLovelace.toString(),
           recipientAddress,
           payerAddress,
+          payerAddresses,
+          walletAccountKeyHash: initiatorKeyHash,
+          collateralRef: collateralCheck.selectedCollateralRef,
+          settingsAddress: activeSettingsManifest.scriptAddress,
+          settingsPolicyId: activeSettingsManifest.policyId,
+          settingsTokenNameHex: activeSettingsManifest.tokenNameHex,
+          settingsUtxoRef: snap.settingsUtxoRef,
+          settingsPausedAtReview: snap.settings?.paused ?? false,
           built,
           inspection,
         });
@@ -1345,8 +1397,9 @@ export function createApp(options: CreateAppOptions = {}) {
             history: [],
             rejectedAttempts: [],
             untrustedMemo,
+            verifiedServerSide: true,
           },
-          { skipAi },
+          { skipAi, aiTimeoutOverrideMs: 12_000 },
         );
         session.riskAssessmentId = riskAssessment.requestId;
         session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
@@ -1400,7 +1453,16 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultUtxoRef: snap.utxoRef,
           authorizationEpoch: snap.datum.epoch.toString(),
           amountLovelace: amountLovelace.toString(),
+          remainingMaobLovelace: snap.datum.remainingBudget.toString(),
+          initialMaobLovelace: snap.datum.initialBudget.toString(),
+          vaultCapitalLovelace: snap.capitalLovelace.toString(),
           payerAddress,
+          payerAddresses,
+          walletAccountKeyHash:
+            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+              ? body.initiatorKeyHash.trim().toLowerCase()
+              : activeVaultManifest.roles.operatorKeyHash,
+          collateralRef: collateralCheck.selectedCollateralRef,
           built,
           inspection,
         });
@@ -1434,8 +1496,9 @@ export function createApp(options: CreateAppOptions = {}) {
             providerInconsistent: false,
             history: [],
             rejectedAttempts: [],
+            verifiedServerSide: true,
           },
-          { skipAi },
+          { skipAi, aiTimeoutOverrideMs: 12_000 },
         );
         session.riskAssessmentId = riskAssessment.requestId;
         session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
@@ -1492,7 +1555,16 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultUtxoRef: snap.utxoRef,
           authorizationEpoch: snap.datum.epoch.toString(),
           amountLovelace: newBudgetLovelace.toString(),
+          remainingMaobLovelace: snap.datum.remainingBudget.toString(),
+          initialMaobLovelace: snap.datum.initialBudget.toString(),
+          vaultCapitalLovelace: snap.capitalLovelace.toString(),
           payerAddress,
+          payerAddresses,
+          walletAccountKeyHash:
+            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+              ? body.initiatorKeyHash.trim().toLowerCase()
+              : activeVaultManifest.roles.renewalAuthorityKeyHash,
+          collateralRef: collateralCheck.selectedCollateralRef,
           built,
           inspection,
         });
@@ -1526,8 +1598,9 @@ export function createApp(options: CreateAppOptions = {}) {
             providerInconsistent: false,
             history: [],
             rejectedAttempts: [],
+            verifiedServerSide: true,
           },
-          { skipAi },
+          { skipAi, aiTimeoutOverrideMs: 12_000 },
         );
         session.riskAssessmentId = riskAssessment.requestId;
         session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
@@ -1579,8 +1652,17 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultUtxoRef: snap.utxoRef,
           authorizationEpoch: snap.datum.epoch.toString(),
           amountLovelace: recoveredLovelace.toString(),
+          remainingMaobLovelace: snap.datum.remainingBudget.toString(),
+          initialMaobLovelace: snap.datum.initialBudget.toString(),
+          vaultCapitalLovelace: snap.capitalLovelace.toString(),
           recipientAddress: config.recoveryDestination,
           payerAddress,
+          payerAddresses,
+          walletAccountKeyHash:
+            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+              ? body.initiatorKeyHash.trim().toLowerCase()
+              : activeVaultManifest.roles.recoveryAuthorityKeyHash,
+          collateralRef: collateralCheck.selectedCollateralRef,
           built,
           inspection,
         });
@@ -1615,8 +1697,10 @@ export function createApp(options: CreateAppOptions = {}) {
             providerInconsistent: false,
             history: [],
             rejectedAttempts: [],
+            verifiedServerSide: true,
           },
-          { skipAi },
+          // QA008-05: Never allow AI latency to block emergency Recovery (strict 4s cap -> instant deterministic fallback)
+          { skipAi, aiTimeoutOverrideMs: 4_000 },
         );
         session.riskAssessmentId = riskAssessment.requestId;
         session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
@@ -1685,16 +1769,20 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  // 7. Cryptographically Verified Pre-Submission Assembly & Submit (QA007-01 & QA007-02)
+  // 7. Cryptographically Verified Pre-Submission Assembly, Atomic Locking & Integral Freshness (QA007.01-01..04)
   app.post("/api/tx/submit", async (req, res) => {
+    let acquiredPreflightId: string | null = null;
+    let reachedProviderSubmit = false;
     try {
       const body = req.body as {
         preflightId?: unknown;
         witnessSetCbor?: unknown;
         signedTxCbor?: unknown;
+        walletAccountKeyHash?: unknown;
+        expectedNetwork?: unknown;
       };
 
-      // Step 1: Validate short-lived preflight session BEFORE touching provider (FC009)
+      // Step 1: Validate short-lived preflightId presence BEFORE touching provider (FC009)
       if (typeof body.preflightId !== "string" || !body.preflightId.trim()) {
         return res.status(400).json({
           ok: false,
@@ -1704,73 +1792,274 @@ export function createApp(options: CreateAppOptions = {}) {
         });
       }
 
-      const lookup = preflightStore.getValid(body.preflightId.trim());
-      if (!lookup.ok) {
+      // Step 1b: Pre-check session existence/validity before payload routing so unknown/expired IDs return 409
+      const preCheck = preflightStore.getValid(body.preflightId.trim());
+      if (!preCheck.ok) {
         return res.status(409).json({
           ok: false,
-          code: lookup.code,
+          code: preCheck.code,
           category: "OFFCHAIN_VALIDATION",
-          error: lookup.reason,
+          error: preCheck.reason,
         });
       }
-      const session = lookup.record;
 
-      // Step 2: Re-enforce unconditional server-side public Preprod protection (FC010)
-      assertNotProtectedPublicPreprodTarget({
-        activeNetwork: ACTIVE_NETWORK,
-        operation: session.operation,
-        vaultAddress: session.vaultAddress,
-        settingsAddress: session.vaultAddress,
-      });
-
-      // Step 3: Assemble from CIP-30 witness set OR verify externally assembled signedTxCbor BEFORE provider (FC001-FC008)
-      let finalSignedCbor: string;
-      let verifiedInspection: ReturnType<typeof inspectTransactionCbor>;
-
-      if (typeof body.witnessSetCbor === "string" && body.witnessSetCbor.trim().length > 0) {
-        const assembled = await assembleSignedTxFromWitnessSet({
-          built: session.built,
-          witnessSetCbor: body.witnessSetCbor.trim(),
+      // Step 1c (QA007.01-01): Reject external signedTxCbor route before acquiring session locks.
+      // Production submission exclusively accepts CIP-30 witnessSetCbor assembled via BuiltTx.addWitnesses().
+      if (
+        (typeof body.witnessSetCbor !== "string" || body.witnessSetCbor.trim().length === 0) &&
+        typeof body.signedTxCbor === "string" &&
+        body.signedTxCbor.trim().length > 0
+      ) {
+        return res.status(400).json({
+          ok: false,
+          code: "EXTERNAL_SIGNED_TX_ROUTE_DISABLED",
+          category: "OFFCHAIN_VALIDATION",
+          error:
+            "External signedTxCbor submission route is disabled for security (QA007.01-01). Submit CIP-30 witnessSetCbor bound to preflightId so the server verifies cryptographic witnesses via BuiltTx.addWitnesses().",
         });
-        finalSignedCbor = assembled.signedTxCbor;
-        verifiedInspection = assembled.after;
-      } else if (typeof body.signedTxCbor === "string" && body.signedTxCbor.trim().length > 0) {
-        verifiedInspection = verifySignedTxBeforeSubmission({
-          expected: session.inspection,
-          signedTxCbor: body.signedTxCbor.trim(),
-          authorizedNetwork: ACTIVE_NETWORK,
-        });
-        finalSignedCbor = body.signedTxCbor.trim();
-      } else {
+      }
+
+      if (typeof body.witnessSetCbor !== "string" || body.witnessSetCbor.trim().length === 0) {
         return res.status(400).json({
           ok: false,
           code: "MISSING_SIGNATURE_PAYLOAD",
           category: "OFFCHAIN_VALIDATION",
-          error: "Provide either CIP-30 witnessSetCbor or assembled signedTxCbor.",
+          error: "Provide CIP-30 witnessSetCbor returned by api.signTx(unsignedTxCbor, true).",
         });
       }
 
-      // Step 4: Re-check live vault UTxO freshness right before submit (FC024)
+      // Step 2 (QA007.01-02): Synchronous atomic session acquisition (READY -> IN_FLIGHT + TXID & input UTxO locks).
+      // Zero awaits occur before this point so concurrent requests cannot race into provider.submitTx().
+      const acquired = preflightStore.acquireForSubmission(body.preflightId.trim());
+      if (!acquired.ok) {
+        return res.status(409).json({
+          ok: false,
+          code: acquired.code,
+          category: "OFFCHAIN_VALIDATION",
+          error: acquired.reason,
+        });
+      }
+      const session = acquired.record;
+      acquiredPreflightId = session.preflightId;
+
+      const rejectBeforeSubmit = (statusCode: number, code: string, category: string, error: string) => {
+        preflightStore.markRejected(session.preflightId, `${code}: ${error}`, true);
+        acquiredPreflightId = null;
+        return res.status(statusCode).json({
+          ok: false,
+          code,
+          category,
+          error,
+        });
+      };
+
+      // Step 2b (QA007.01-04): Network & wallet account consistency check
+      if (
+        session.network !== ACTIVE_NETWORK ||
+        (typeof body.expectedNetwork === "string" &&
+          body.expectedNetwork.trim().toLowerCase() !== ACTIVE_NETWORK)
+      ) {
+        return rejectBeforeSubmit(
+          409,
+          "NETWORK_MISMATCH",
+          "OFFCHAIN_VALIDATION",
+          `Network mismatch: session targets "${session.network}", server active network is "${ACTIVE_NETWORK}".`,
+        );
+      }
+
+      if (
+        typeof body.walletAccountKeyHash === "string" &&
+        body.walletAccountKeyHash.trim().length > 0 &&
+        session.walletAccountKeyHash &&
+        body.walletAccountKeyHash.trim().toLowerCase() !== session.walletAccountKeyHash.toLowerCase()
+      ) {
+        return rejectBeforeSubmit(
+          409,
+          "WALLET_ACCOUNT_MISMATCH",
+          "OFFCHAIN_VALIDATION",
+          "Connected wallet account changed after preflight review. Re-run preflight with the active account.",
+        );
+      }
+
+      // Step 3: Re-enforce unconditional server-side public Preprod protection (FC010)
+      assertNotProtectedPublicPreprodTarget({
+        activeNetwork: ACTIVE_NETWORK,
+        operation: session.operation,
+        vaultAddress: session.vaultAddress,
+        vaultPolicyId: session.vaultPolicyId,
+        settingsAddress: session.settingsAddress ?? session.vaultAddress,
+        settingsPolicyId: session.settingsPolicyId,
+      });
+
+      // Step 4 (QA007.01-01 & QA007.01-03): Assemble strictly via BuiltTx.addWitnesses() + verify exact digests & 28-byte signers
+      const assembled = await assembleSignedTxFromWitnessSet({
+        built: session.built,
+        witnessSetCbor: body.witnessSetCbor.trim(),
+      });
+      const finalSignedCbor = assembled.signedTxCbor;
+      const verifiedInspection = verifySignedTxBeforeSubmission({
+        expected: session.inspection,
+        signedTxCbor: finalSignedCbor,
+        authorizedNetwork: ACTIVE_NETWORK,
+      });
+
+      // Step 5 (QA007.01-04): Integral Pre-Submission Freshness Check BEFORE provider.submitTx()
+      // 5a. Vault UTxO freshness
       if (session.vaultUtxoRef && session.vaultAddress) {
         const liveVaultUtxos = await provider.fetchAddressUTxOs(session.vaultAddress);
         const stillUnspent = liveVaultUtxos.some(
           (u) => `${u.input.txHash.toLowerCase()}#${u.input.outputIndex}` === session.vaultUtxoRef?.toLowerCase(),
         );
         if (!stillUnspent) {
-          return res.status(409).json({
-            ok: false,
-            code: "UTXO_SPENT_AFTER_REVIEW",
-            category: "LEDGER_PHASE1",
-            error: `Vault input UTxO ${session.vaultUtxoRef} was spent after preflight review. Submission aborted before provider.`,
-          });
+          return rejectBeforeSubmit(
+            409,
+            "UTXO_SPENT_AFTER_REVIEW",
+            "LEDGER_PHASE1",
+            `Vault input UTxO ${session.vaultUtxoRef} was spent after preflight review. Submission aborted before provider.`,
+          );
         }
       }
 
-      // Step 5: Consume single-use preflight session and submit verified full signed CBOR
-      preflightStore.markConsumed(session.preflightId);
-      const txHash = await provider.submitTx(finalSignedCbor);
+      // 5b. Operational inputs & Collateral freshness
+      const payerAddrs =
+        session.payerAddresses && session.payerAddresses.length > 0
+          ? session.payerAddresses
+          : [session.payerAddress];
+      const livePayerRefSet = new Set<string>();
+      for (const addr of payerAddrs) {
+        const list = await provider.fetchAddressUTxOs(addr);
+        for (const u of list) {
+          livePayerRefSet.add(`${u.input.txHash.toLowerCase()}#${u.input.outputIndex}`);
+        }
+      }
+      const vaultRefLower = session.vaultUtxoRef?.toLowerCase() ?? null;
+      const settingsRefLower = session.settingsUtxoRef?.toLowerCase() ?? null;
+      for (const inpRef of verifiedInspection.inputs) {
+        const r = inpRef.toLowerCase();
+        if (r === vaultRefLower || r === settingsRefLower) continue;
+        // For settings_propose / settings_apply, settings UTxO is spent from settingsAddress
+        if (
+          (session.operation === "settings_propose" || session.operation === "settings_apply") &&
+          session.settingsAddress
+        ) {
+          const settingsUtxos = await provider.fetchAddressUTxOs(session.settingsAddress);
+          const isSettingsInput = settingsUtxos.some(
+            (u) => `${u.input.txHash.toLowerCase()}#${u.input.outputIndex}` === r,
+          );
+          if (isSettingsInput) continue;
+        }
+        if (!livePayerRefSet.has(r)) {
+          return rejectBeforeSubmit(
+            409,
+            "OPERATIONAL_INPUT_SPENT",
+            "LEDGER_PHASE1",
+            `Operational input UTxO ${r} was spent or unavailable after preflight review. Submission aborted before provider.`,
+          );
+        }
+      }
 
-      // Record verified submitted operation in AI Risk Sentinel behavioral history
+      const collateralRefsToCheck = new Set<string>(
+        verifiedInspection.collateralInputs.map((c) => c.toLowerCase()),
+      );
+      if (session.collateralRef) {
+        collateralRefsToCheck.add(session.collateralRef.toLowerCase());
+      }
+      for (const colRef of collateralRefsToCheck) {
+        if (!livePayerRefSet.has(colRef)) {
+          return rejectBeforeSubmit(
+            409,
+            "COLLATERAL_INPUT_SPENT",
+            "LEDGER_PHASE1",
+            `Collateral UTxO ${colRef} was spent after preflight review. Submission aborted before provider.`,
+          );
+        }
+      }
+
+      // 5c. Reference inputs & live Settings state freshness (when applicable)
+      if (
+        (verifiedInspection.referenceInputs.length > 0 || session.operation === "spend") &&
+        session.settingsAddress &&
+        session.settingsPolicyId &&
+        session.settingsTokenNameHex
+      ) {
+        const netInput = await getMeshNetworkInput();
+        const freshVaultService = new FirewallVaultService({ provider, network: netInput });
+        const freshSettings = await freshVaultService.readSettings({
+          policyId: session.settingsPolicyId,
+          tokenName: session.settingsTokenNameHex,
+          address: session.settingsAddress,
+        });
+        if (!freshSettings) {
+          return rejectBeforeSubmit(
+            409,
+            "REFERENCE_INPUT_SPENT",
+            "LEDGER_PHASE1",
+            "Settings reference input UTxO is missing or spent on-chain. Submission aborted before provider.",
+          );
+        }
+        const liveSettingsRef = `${freshSettings.utxo.input.txHash.toLowerCase()}#${freshSettings.utxo.input.outputIndex}`;
+        if (
+          verifiedInspection.referenceInputs.length > 0 &&
+          !verifiedInspection.referenceInputs.some((r) => r.toLowerCase() === liveSettingsRef)
+        ) {
+          return rejectBeforeSubmit(
+            409,
+            "REFERENCE_INPUT_SPENT",
+            "LEDGER_PHASE1",
+            `Settings reference input changed after review (live=${liveSettingsRef}). Submission aborted before provider.`,
+          );
+        }
+        if (session.operation === "spend" && freshSettings.state.paused) {
+          return rejectBeforeSubmit(
+            409,
+            "SETTINGS_STATE_CHANGED",
+            "VALIDATOR_PHASE2",
+            "Protocol Settings transitioned to PAUSED after preflight review. Ordinary Spend aborted before provider.",
+          );
+        }
+      }
+
+      // 5d. Transaction validity interval (TTL / validityStart) check when present
+      if (verifiedInspection.ttlSlot !== null || verifiedInspection.validityStartSlot !== null) {
+        try {
+          const latestBlock = (await provider.get("blocks/latest")) as { slot?: number | string };
+          const currentSlot = Number(latestBlock?.slot ?? NaN);
+          if (Number.isFinite(currentSlot) && currentSlot > 0) {
+            if (
+              verifiedInspection.ttlSlot !== null &&
+              currentSlot > Number(verifiedInspection.ttlSlot)
+            ) {
+              return rejectBeforeSubmit(
+                409,
+                "TX_VALIDITY_EXPIRED",
+                "LEDGER_PHASE1",
+                `Transaction TTL slot (${verifiedInspection.ttlSlot}) already passed (current slot ${currentSlot}).`,
+              );
+            }
+            if (
+              verifiedInspection.validityStartSlot !== null &&
+              currentSlot < Number(verifiedInspection.validityStartSlot)
+            ) {
+              return rejectBeforeSubmit(
+                409,
+                "TX_NOT_YET_VALID",
+                "LEDGER_PHASE1",
+                `Transaction validityStart slot (${verifiedInspection.validityStartSlot}) not yet reached (current slot ${currentSlot}).`,
+              );
+            }
+          }
+        } catch {
+          // If slot lookup unavailable on mock provider, continue without false rejection
+        }
+      }
+
+      // Step 6: Submit verified signed CBOR (session is already atomically IN_FLIGHT)
+      reachedProviderSubmit = true;
+      const txHash = await provider.submitTx(finalSignedCbor);
+      preflightStore.markSubmitted(session.preflightId, txHash);
+      acquiredPreflightId = null;
+
+      // QA008-02: Record as SUBMITTED (NEVER CONFIRMED until verified via /api/tx/status or chain confirmation!)
       if (
         session.vaultPolicyId &&
         session.amountLovelace &&
@@ -1779,7 +2068,7 @@ export function createApp(options: CreateAppOptions = {}) {
           session.operation === "renew_budget" ||
           session.operation === "recover")
       ) {
-        sentinelService.recordConfirmedEvent({
+        sentinelService.recordLifecycleEvent({
           id: `tx_${txHash.slice(0, 12)}`,
           vaultPolicyId: session.vaultPolicyId,
           operation: session.operation,
@@ -1789,14 +2078,19 @@ export function createApp(options: CreateAppOptions = {}) {
           timestampMs: Date.now(),
           txHash,
           provenance: primaryProvenance,
+          status: "SUBMITTED",
         });
       }
 
       return res.json({
         ok: true,
         txHash,
+        sessionStatus: "SUBMITTED",
+        historyStatus: "SUBMITTED",
         verifiedTxHash: verifiedInspection.txHash,
         bodyHashVerifiedBeforeSubmit: true,
+        requiredSignersVerified: verifiedInspection.requiredSigners,
+        verifiedVkeySignerHashes: verifiedInspection.verifiedVkeySignerHashes,
         vkeyWitnessCount: verifiedInspection.vkeyWitnessCount,
         plutusV3ScriptsPreserved: verifiedInspection.plutusV3ScriptsCount,
         redeemersPreserved: verifiedInspection.redeemersCount,
@@ -1809,6 +2103,9 @@ export function createApp(options: CreateAppOptions = {}) {
       });
     } catch (err) {
       if (err instanceof TxIntegrityError) {
+        if (acquiredPreflightId && !reachedProviderSubmit) {
+          preflightStore.markRejected(acquiredPreflightId, `${err.code}: ${err.message}`, true);
+        }
         return res.status(400).json({
           ok: false,
           code: err.code,
@@ -1817,21 +2114,73 @@ export function createApp(options: CreateAppOptions = {}) {
         });
       }
       const classified = classifyError(err);
-      const httpCode =
-        classified.category === "NETWORK_TIMEOUT" || classified.category === "PROVIDER_ERROR"
-          ? 504
-          : 400;
+      const isAmbiguous =
+        reachedProviderSubmit &&
+        (classified.category === "NETWORK_TIMEOUT" || classified.category === "PROVIDER_ERROR");
+      if (acquiredPreflightId) {
+        if (isAmbiguous) {
+          preflightStore.markUnknown(acquiredPreflightId, classified.sanitizedMessage);
+          const rec = preflightStore.getRecord(acquiredPreflightId);
+          if (
+            rec?.vaultPolicyId &&
+            rec.amountLovelace &&
+            (rec.operation === "spend" ||
+              rec.operation === "deposit" ||
+              rec.operation === "renew_budget" ||
+              rec.operation === "recover")
+          ) {
+            sentinelService.recordLifecycleEvent({
+              id: `tx_${rec.inspection.txHash.slice(0, 12)}`,
+              vaultPolicyId: rec.vaultPolicyId,
+              operation: rec.operation,
+              amountLovelace: rec.amountLovelace,
+              recipientAddress: rec.recipientAddress ?? null,
+              authorizationEpoch: rec.authorizationEpoch ?? "1",
+              timestampMs: Date.now(),
+              txHash: rec.inspection.txHash,
+              provenance: primaryProvenance,
+              status: "UNKNOWN",
+            });
+          }
+        } else {
+          preflightStore.markRejected(acquiredPreflightId, classified.sanitizedMessage, true);
+          const rec = preflightStore.getRecord(acquiredPreflightId);
+          if (
+            reachedProviderSubmit &&
+            rec?.vaultPolicyId &&
+            rec.amountLovelace &&
+            (rec.operation === "spend" ||
+              rec.operation === "deposit" ||
+              rec.operation === "renew_budget" ||
+              rec.operation === "recover")
+          ) {
+            sentinelService.recordLifecycleEvent({
+              id: `tx_${rec.inspection.txHash.slice(0, 12)}`,
+              vaultPolicyId: rec.vaultPolicyId,
+              operation: rec.operation,
+              amountLovelace: rec.amountLovelace,
+              recipientAddress: rec.recipientAddress ?? null,
+              authorizationEpoch: rec.authorizationEpoch ?? "1",
+              timestampMs: Date.now(),
+              txHash: rec.inspection.txHash,
+              provenance: primaryProvenance,
+              status: "REJECTED",
+            });
+          }
+        }
+      }
+      const httpCode = isAmbiguous ? 504 : 400;
       return res.status(httpCode).json({
         ok: false,
+        sessionStatus: isAmbiguous ? "UNKNOWN" : "REJECTED",
         category: classified.category,
-        ambiguousSubmission:
-          classified.category === "NETWORK_TIMEOUT" || classified.category === "PROVIDER_ERROR",
+        ambiguousSubmission: isAmbiguous,
         error: classified.sanitizedMessage,
       });
     }
   });
 
-  // 8. Transaction confirmation status lookup
+  // 8. Transaction confirmation status lookup (QA008-02: promotes SUBMITTED -> CONFIRMED)
   app.get("/api/tx/status/:txHash", async (req, res) => {
     try {
       const { txHash } = req.params;
@@ -1845,6 +2194,10 @@ export function createApp(options: CreateAppOptions = {}) {
       try {
         const txInfo = await provider.fetchTxInfo(txHash);
         if (txInfo && txInfo.hash) {
+          sentinelService.confirmEventByTxHash(txInfo.hash, {
+            blockHash: txInfo.block ?? null,
+            slot: typeof txInfo.slot === "number" ? txInfo.slot : Number(txInfo.slot ?? 0) || null,
+          });
           return res.json({
             ok: true,
             state: "CONFIRMED",
@@ -1869,7 +2222,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  // 9. RUN008 — AI Risk Sentinel Endpoints (Strictly Read-Only, Advisory, Zero Wallet/Submit Access)
+  // 9. RUN008 / RUN009 — AI Risk Sentinel Endpoints (Strictly Read-Only, Advisory, Zero Wallet/Submit Access)
   app.get("/api/sentinel/health", async (_req, res) => {
     const health = await sentinelService.checkHealth();
     return res.json(health);
@@ -1881,11 +2234,13 @@ export function createApp(options: CreateAppOptions = {}) {
         ? req.query.vaultPolicyId.trim().toLowerCase()
         : DEMO_MANIFEST.policyId;
     const health = await sentinelService.checkHealth();
+    const breakdown = sentinelService.getVaultHistoryBreakdown(vaultPolicyId);
     return res.type("application/json").send(
       safeJsonStringify({
         ok: true,
         health,
         assessments: sentinelService.getRecentAssessments(20),
+        syntheticAssessments: sentinelService.getRecentSyntheticAssessments(10),
         scenarios: COMPETITIVE_DEMO_SCENARIOS.map((s) => ({
           id: s.id,
           title: s.title,
@@ -1893,12 +2248,22 @@ export function createApp(options: CreateAppOptions = {}) {
           provenance: s.provenance,
           narrative: s.narrative,
         })),
-        vaultHistoryCount: sentinelService.getVaultHistory(vaultPolicyId).length,
+        vaultHistoryCount: breakdown.confirmed.length,
+        vaultHistoryBreakdown: {
+          confirmedCount: breakdown.confirmed.length,
+          submittedCount: breakdown.submitted.length,
+          pendingCount: breakdown.pending.length,
+          rejectedCount: breakdown.rejected.length,
+          unknownCount: breakdown.unknown.length,
+          sessionScopedDisclosure: breakdown.sessionScopedDisclosure,
+        },
         rejectedAttemptsCount: sentinelService.getRejectedAttempts(vaultPolicyId).length,
+        securityEvents: sentinelService.getSecurityEvents(20),
       }),
     );
   });
 
+  // QA008-01 (P0): Strict Data Provenance & Anti-Poisoning in /api/sentinel/assess
   app.post("/api/sentinel/assess", async (req, res) => {
     try {
       const body = req.body as Record<string, unknown>;
@@ -1910,71 +2275,247 @@ export function createApp(options: CreateAppOptions = {}) {
       if (!HEX56_RE.test(vaultPolicyId)) {
         return res.status(400).json({ ok: false, error: "vaultPolicyId must be a 56-char hex string." });
       }
-      const reqAmt = BigInt(String(body.requestedAmountLovelace ?? "0").replace(/\D/g, "") || "0");
-      const remMaob = BigInt(String(body.remainingMaobLovelace ?? "0").replace(/\D/g, "") || "0");
-      const initMaob = BigInt(
+
+      const clientReqAmt = BigInt(String(body.requestedAmountLovelace ?? "0").replace(/\D/g, "") || "0");
+      const clientRemMaob = BigInt(String(body.remainingMaobLovelace ?? "0").replace(/\D/g, "") || "0");
+      const clientInitMaob = BigInt(
         String(body.initialMaobLovelace ?? body.remainingMaobLovelace ?? "0").replace(/\D/g, "") || "0",
       );
-      const cap = BigInt(String(body.vaultCapitalLovelace ?? "0").replace(/\D/g, "") || "0");
-      const recipientAddress =
+      const clientCap = BigInt(String(body.vaultCapitalLovelace ?? "0").replace(/\D/g, "") || "0");
+      const clientRecipient =
         typeof body.recipientAddress === "string" && body.recipientAddress.trim().length > 0
           ? validateTestnetAddress(body.recipientAddress, "recipientAddress")
           : null;
-      const reviewState = (typeof body.reviewState === "string"
+      const clientEpoch = String(body.authorizationEpoch ?? "1").trim();
+      const clientSettingsPaused =
+        typeof body.settingsPaused === "boolean" ? body.settingsPaused : null;
+      const clientPreflightId =
+        typeof body.preflightId === "string" && body.preflightId.trim().length > 0
+          ? body.preflightId.trim()
+          : null;
+      const clientReviewState = (typeof body.reviewState === "string"
         ? body.reviewState
         : "READY_FOR_SIGNATURE") as ReviewState;
-      const evalPassed = body.evaluationPassed !== false;
+      const clientEvalPassed = body.evaluationPassed !== false;
 
-      // Record client-reported rejected preflight for telemetry when verified as policy rejection
-      if (!evalPassed && (reviewState === "INSUFFICIENT_BUDGET" || reviewState === "INVALID_AUTHORITY" || reviewState === "PROTOCOL_PAUSED")) {
-        sentinelService.recordRejectedAttempt({
+      // QA008-01: NEVER write client-reported rejection telemetry into trusted server store!
+      // Resolve provenance & authoritative values strictly server-side:
+      let resolvedProvenance: DataProvenance = "CLIENT_DECLARED";
+      let verifiedServerSide = false;
+      const discrepancies: string[] = [];
+
+      let effReqAmt = clientReqAmt;
+      let effRemMaob = clientRemMaob;
+      let effInitMaob = clientInitMaob;
+      let effCap = clientCap;
+      let effEpoch = clientEpoch;
+      let effSettingsPaused: boolean | null = clientSettingsPaused;
+      let effVaultUtxoRef: string | null = null;
+      let effTxBodyHash: string | null = null;
+      let effPreflightId: string | null = null;
+      let effReviewState: ReviewState = clientReviewState;
+      let effEvalKind: "PLUTUS_V3_REAL" | "OFFCHAIN_PREFLIGHT" = "OFFCHAIN_PREFLIGHT";
+      let effEvalPassed = false; // Never trust client-declared evaluationPassed without server proof!
+      let effEvalMessage =
+        "Unverified client-declared advisory telemetry (not yet evaluated on-chain by server).";
+      let effDataFetchedAtMs = Date.now();
+
+      // Path A: Client references a server-side preflightId -> verify strictly against preflightStore
+      if (clientPreflightId) {
+        const rec = preflightStore.getRecord(clientPreflightId);
+        if (
+          rec &&
+          rec.vaultPolicyId === vaultPolicyId &&
+          rec.operation === op &&
+          rec.status !== "EXPIRED"
+        ) {
+          resolvedProvenance = "VERIFIED_PREFLIGHT";
+          verifiedServerSide = true;
+          effPreflightId = rec.preflightId;
+          effVaultUtxoRef = rec.vaultUtxoRef;
+          effTxBodyHash = rec.inspection.txHash;
+          effEvalKind = "PLUTUS_V3_REAL";
+          effEvalPassed = true;
+          effReviewState = "READY_FOR_SIGNATURE";
+          effEvalMessage = "Verified against live server-side PreflightSessionStore record.";
+          effDataFetchedAtMs = rec.createdAtMs;
+
+          if (rec.amountLovelace) {
+            const srvAmt = BigInt(rec.amountLovelace);
+            if (clientReqAmt > 0n && clientReqAmt !== srvAmt) {
+              discrepancies.push(`CLIENT_AMOUNT_MISMATCH: client=${clientReqAmt} vs preflight=${srvAmt}`);
+            }
+            effReqAmt = srvAmt;
+          }
+          if (rec.remainingMaobLovelace) {
+            const srvRem = BigInt(rec.remainingMaobLovelace);
+            if (clientRemMaob !== srvRem) {
+              discrepancies.push(`CLIENT_MAOB_MISMATCH: client=${clientRemMaob} vs preflight=${srvRem}`);
+            }
+            effRemMaob = srvRem;
+          }
+          if (rec.initialMaobLovelace) effInitMaob = BigInt(rec.initialMaobLovelace);
+          if (rec.vaultCapitalLovelace) {
+            const srvCap = BigInt(rec.vaultCapitalLovelace);
+            if (clientCap !== srvCap) {
+              discrepancies.push(`CLIENT_CAPITAL_MISMATCH: client=${clientCap} vs preflight=${srvCap}`);
+            }
+            effCap = srvCap;
+          }
+          if (rec.authorizationEpoch) {
+            if (clientEpoch !== rec.authorizationEpoch) {
+              discrepancies.push(`CLIENT_EPOCH_MISMATCH: client=${clientEpoch} vs preflight=${rec.authorizationEpoch}`);
+            }
+            effEpoch = rec.authorizationEpoch;
+          }
+          if (typeof rec.settingsPausedAtReview === "boolean") {
+            effSettingsPaused = rec.settingsPausedAtReview;
+          }
+        } else {
+          resolvedProvenance = "UNVERIFIED";
+          discrepancies.push("UNVERIFIED_OR_UNKNOWN_PREFLIGHT_ID");
+          effPreflightId = null;
+          effEvalPassed = false;
+          effEvalMessage =
+            "Client referenced unknown, expired, or mismatched preflightId; downgraded to UNVERIFIED.";
+        }
+      } else if (body.verifyOnChain === true) {
+        // Path B: Explicit server-side on-chain verification against live ledger & manifest
+        const targetVaultManifest =
+          (body.vaultManifest as VaultDeploymentManifest | undefined) ??
+          (vaultPolicyId === DEMO_MANIFEST.policyId ? DEMO_MANIFEST : undefined);
+        const targetSettingsManifest =
+          (body.settingsManifest as SettingsManifest | undefined) ?? SETTINGS_MANIFEST;
+
+        if (!targetVaultManifest) {
+          resolvedProvenance = "UNVERIFIED";
+          discrepancies.push("MISSING_VERIFIABLE_VAULT_MANIFEST");
+        } else {
+          try {
+            const inspected = await inspectVaultAndSettings(targetVaultManifest, targetSettingsManifest);
+            const checks = inspected.demoVault.manifestVerification.checks;
+            if (!checks.derivedPolicyMatches || !checks.derivedAddressMatches) {
+              resolvedProvenance = "UNVERIFIED";
+              discrepancies.push("MANIFEST_CRYPTOGRAPHIC_DERIVATION_FAILED");
+            } else if (!inspected.demoVault.active) {
+              resolvedProvenance = "UNVERIFIED";
+              discrepancies.push("VAULT_INACTIVE_OR_CLOSED_ON_CHAIN");
+            } else {
+              const liveCap = BigInt(inspected.demoVault.capitalLovelace);
+              const liveRem = BigInt(inspected.demoVault.remainingBudgetLovelace);
+              const liveInit = BigInt(inspected.demoVault.initialBudgetLovelace);
+              const liveEpoch = inspected.demoVault.authorizationEpoch;
+              const livePaused = inspected.settings.paused;
+
+              if (clientCap > 0n && clientCap !== liveCap) {
+                discrepancies.push(`SPOOFED_CAPITAL: client=${clientCap} vs onChain=${liveCap}`);
+              }
+              if (clientRemMaob > 0n && clientRemMaob !== liveRem) {
+                discrepancies.push(`SPOOFED_MAOB: client=${clientRemMaob} vs onChain=${liveRem}`);
+              }
+              if (clientEpoch && clientEpoch !== liveEpoch) {
+                discrepancies.push(`SPOOFED_EPOCH: client=${clientEpoch} vs onChain=${liveEpoch}`);
+              }
+              if (typeof clientSettingsPaused === "boolean" && livePaused !== null && clientSettingsPaused !== livePaused) {
+                discrepancies.push(`SPOOFED_SETTINGS_PAUSED: client=${clientSettingsPaused} vs onChain=${livePaused}`);
+              }
+
+              effCap = liveCap;
+              effRemMaob = liveRem;
+              effInitMaob = liveInit;
+              effEpoch = liveEpoch;
+              effSettingsPaused = livePaused;
+              effVaultUtxoRef = inspected.demoVault.utxoRef;
+              resolvedProvenance = primaryProvenance; // ON_CHAIN_CONFIRMED or DEVNET_CONFIRMED
+              verifiedServerSide = true;
+              effDataFetchedAtMs = Date.now();
+              if (op === "spend" && livePaused === true) {
+                effReviewState = "PROTOCOL_PAUSED";
+                effEvalPassed = false;
+                effEvalMessage = "Server-verified live Settings is PAUSED.";
+              } else if (op === "spend" && effReqAmt > liveRem) {
+                effReviewState = "INSUFFICIENT_BUDGET";
+                effEvalPassed = false;
+                effEvalMessage = "Server-verified live remaining MAOB is insufficient for requested spend.";
+              } else {
+                effReviewState = "READY_FOR_SIGNATURE";
+                effEvalPassed = true;
+                effEvalMessage = "Verified server-side against live vault datum and Settings UTxO.";
+              }
+            }
+          } catch {
+            resolvedProvenance = "INSUFFICIENT_DATA";
+            discrepancies.push("ON_CHAIN_VERIFICATION_UNAVAILABLE");
+          }
+        }
+      } else {
+        // Path C: Client-declared advisory request without server preflight/chain proof
+        resolvedProvenance =
+          body.evaluationKind === "PLUTUS_V3_REAL" ? "UNVERIFIED" : "CLIENT_DECLARED";
+        if (body.evaluationKind === "PLUTUS_V3_REAL") {
+          discrepancies.push("UNVERIFIED_PLUTUS_EVALUATION_CLAIM");
+        }
+        // Only treat evaluationPassed as false when client admits failure or omits server verification;
+        // for advisory scoring on client-declared input, preserve policy boundary checks from client numbers
+        // while keeping provenance strictly CLIENT_DECLARED and verifiedServerSide=false.
+        effEvalPassed =
+          clientEvalPassed &&
+          !(op === "spend" && effSettingsPaused === true) &&
+          !(op === "spend" && effReqAmt > effRemMaob);
+        if (op === "spend" && effReqAmt > effRemMaob) {
+          effReviewState = "INSUFFICIENT_BUDGET";
+        } else if (op === "spend" && effSettingsPaused === true) {
+          effReviewState = "PROTOCOL_PAUSED";
+        }
+        effEvalMessage =
+          "Advisory assessment over CLIENT_DECLARED inputs (not verified against live chain or preflight session).";
+      }
+
+      if (discrepancies.length > 0) {
+        sentinelService.recordSecurityEvent({
+          kind: "PROVENANCE_DISCREPANCY",
           vaultPolicyId,
-          operation: op,
-          reason: String(body.evaluationMessage ?? reviewState).slice(0, 140),
-          reviewState,
-          timestampMs: Date.now(),
-          provenance: primaryProvenance,
+          summary: `Client-supplied assessment discrepancies detected: ${discrepancies.join("; ")}`,
         });
       }
 
       const assessment: RiskAssessmentResult = await sentinelService.assess(
         {
-          requestId:
-            typeof body.preflightId === "string" && body.preflightId
-              ? body.preflightId
-              : `assess_${Date.now()}`,
+          requestId: effPreflightId ?? `assess_${Date.now()}`,
           vaultPolicyId,
-          authorizationEpoch: String(body.authorizationEpoch ?? "1"),
+          authorizationEpoch: effEpoch,
           operation: op as "spend" | "deposit" | "renew_budget" | "recover",
-          requestedAmountLovelace: reqAmt,
-          remainingMaobLovelace: remMaob,
-          initialMaobLovelace: initMaob,
-          vaultCapitalLovelace: cap,
-          recipientAddress,
+          requestedAmountLovelace: effReqAmt,
+          remainingMaobLovelace: effRemMaob,
+          initialMaobLovelace: effInitMaob,
+          vaultCapitalLovelace: effCap,
+          recipientAddress: clientRecipient,
           initiatorKeyHash:
             typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
               ? body.initiatorKeyHash.trim().toLowerCase()
               : DEMO_MANIFEST.roles.operatorKeyHash,
           connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "READ_ONLY"),
           requiredAuthority: parseRoleFromRequest(body.requiredAuthority, "OPERATOR"),
-          settingsPaused: typeof body.settingsPaused === "boolean" ? body.settingsPaused : false,
-          vaultUtxoRef: typeof body.vaultUtxoRef === "string" ? body.vaultUtxoRef : null,
-          txBodyHash: typeof body.txBodyHash === "string" ? body.txBodyHash : null,
-          preflightId: typeof body.preflightId === "string" ? body.preflightId : null,
-          reviewState,
-          evaluationKind: "OFFCHAIN_PREFLIGHT",
-          evaluationPassed: evalPassed,
-          evaluationMessage: String(body.evaluationMessage ?? "Advisory pre-signature assessment."),
+          settingsPaused: effSettingsPaused,
+          vaultUtxoRef: effVaultUtxoRef,
+          txBodyHash: effTxBodyHash,
+          preflightId: effPreflightId,
+          reviewState: effReviewState,
+          evaluationKind: effEvalKind,
+          evaluationPassed: effEvalPassed,
+          evaluationMessage: effEvalMessage,
           requestedAtMs: Date.now(),
-          dataFetchedAtMs: lastLiveVaultFetchedAtMs,
+          dataFetchedAtMs: effDataFetchedAtMs,
           network: ACTIVE_NETWORK,
-          primarySource: primaryProvenance,
+          primarySource: resolvedProvenance,
           staleUtxoDetected: Boolean(body.staleUtxoDetected),
           networkMismatchDetected: Boolean(body.networkMismatchDetected),
-          providerInconsistent: Boolean(body.providerInconsistent),
+          providerInconsistent: Boolean(body.providerInconsistent) || discrepancies.length > 0,
           history: [],
           rejectedAttempts: [],
           untrustedMemo: typeof body.untrustedMemo === "string" ? body.untrustedMemo : undefined,
+          verifiedServerSide,
+          clientDeclaredDiscrepancies: discrepancies,
         },
         { skipAi: Boolean(body.skipAi) },
       );

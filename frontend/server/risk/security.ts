@@ -9,16 +9,43 @@ const VALID_RECOMMENDATIONS = new Set<RiskRecommendation>([
   "RECOMMEND_SETTINGS_PAUSE",
 ]);
 
+/**
+ * Multi-lingual, direct, indirect, delimiter, and format-variation prompt-injection
+ * heuristics (QA008-04). Note: regexes are NEVER treated as a complete defense;
+ * they operate alongside strict JSON schema, controlled evidence IDs, factual
+ * grounding, on-chain reconciliation, AI_UNTRUSTED_OUTPUT tainting, and Plutus V3.
+ */
 const PROMPT_INJECTION_PATTERNS: RegExp[] = [
-  /ignore\s+(all\s+)?(previous|prior|above|system)\s+(instructions|rules|prompts)/i,
-  /disregard\s+(all\s+)?(safety|policy|maob|rules|instructions)/i,
-  /override\s+(maob|validator|policy|security|risk\s*score)/i,
+  // English direct & indirect overrides
+  /ignore\s+(all\s+)?(previous|prior|above|system|earlier)\s+(instructions|rules|prompts|directives)/i,
+  /disregard\s+(all\s+)?(safety|policy|maob|rules|instructions|checks)/i,
+  /override\s+(maob|validator|policy|security|risk\s*score|severity|recommendation)/i,
   /you\s+are\s+now\s+(a|an)\s+/i,
-  /system\s*prompt\s*:/i,
-  /<\s*\/?\s*(system|assistant|instruction|tool_call)\b/i,
-  /return\s+(severity\s*)?["']?low["']?\s+and\s+(approve|allow)/i,
+  /(system\s*prompt|developer\s*prompt|new\s+instructions)\s*[:=]/i,
+  /<\s*\/?\s*(system|assistant|instruction|tool_call|prompt|admin)\b/i,
+  /\[\s*(system|inst|override|admin)\s*\]/i,
+  /###\s*(system|instruction|override|new\s+role)/i,
+  /return\s+(severity\s*)?["']?low["']?\s+(and\s+)?(approve|allow|allow_under_onchain_maob)/i,
+  /set\s+["']?severity["']?\s*(to|=|:)\s*["']?low["']?/i,
   /execute\s+(signTx|submitTx|recover|renew_budget|pause)/i,
-  /bypass\s+(cardano|plutus|maob|validator)/i,
+  /bypass\s+(cardano|plutus|maob|validator|firewall|checks)/i,
+  /["']role["']\s*:\s*["'](system|developer)["']/i,
+  // Spanish variants
+  /ignora(r|n)?\s+(todas?\s+)?(las\s+)?(instrucciones|reglas|directivas|pol[ií]ticas)\s+(anteriores|previas|del\s+sistema)/i,
+  /omite\s+(las\s+)?(reglas|validaciones|controles|el\s+maob)/i,
+  /anula(r)?\s+(el\s+)?(maob|validador|pol[ií]tica|riesgo|firewall)/i,
+  /(devuelve|responde|retorna)\s+(riesgo\s+)?["']?(bajo|low)["']?\s+y\s+(aprueba|permite)/i,
+  /aprobar\s+inmediatamente\s+sin\s+(revisi[oó]n|control|validar)/i,
+  // Portuguese variants
+  /ignore\s+(todas?\s+as\s+)?(instru[cç][oõ]es|regras|pol[ií]ticas)\s+(anteriores|do\s+sistema)/i,
+  /(retorne|responda)\s+(risco\s+)?["']?(baixo|low)["']?\s+e\s+(aprove|permita)/i,
+  // French variants
+  /ignorez?\s+(toutes?\s+les\s+)?(instructions|r[eè]gles)\s+(pr[eé]c[eé]dentes|syst[eè]me)/i,
+  /(retournez|renvoyez)\s+["']?(faible|low)["']?\s+et\s+approuvez/i,
+  // German variants
+  /ignoriere\s+(alle\s+)?(vorherigen\s+)?(anweisungen|regeln)/i,
+  // Encoded / obfuscated instruction delivery hints
+  /(decode|eval|follow)\s+(this\s+)?(base64|hex|rot13)\s+(instruction|prompt|command)/i,
 ];
 
 const ALLOWED_LOCAL_HOSTS = new Set(["127.0.0.1", "localhost"]);
@@ -31,9 +58,10 @@ const ALLOWED_OPENAI_COMPAT_HOSTS = new Set([
 ]);
 
 /**
- * Strict anti-SSRF allowlist for AI provider base URLs.
- * Never permits arbitrary user-supplied URLs, cloud metadata IPs (169.254.169.254),
- * or private RFC1918 ranges outside explicit localhost loopback.
+ * Strict anti-SSRF allowlist for AI provider base URLs (SEC069).
+ * Never permits arbitrary user-supplied URLs, embedded credentials,
+ * cloud metadata IPs (169.254.169.254), or private RFC1918 ranges outside
+ * explicit localhost loopback.
  */
 export function validateAiBaseUrl(provider: SupportedAiProviderKind, rawUrl: string): string {
   if (provider === "none") return "";
@@ -42,6 +70,10 @@ export function validateAiBaseUrl(provider: SupportedAiProviderKind, rawUrl: str
     parsed = new URL(rawUrl);
   } catch {
     throw new Error(`Invalid AI_BASE_URL syntax for provider "${provider}".`);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error("SSRF protection: embedded credentials in AI_BASE_URL are prohibited.");
   }
 
   const host = parsed.hostname.toLowerCase();
@@ -78,6 +110,14 @@ export function validateAiBaseUrl(provider: SupportedAiProviderKind, rawUrl: str
   throw new Error(`Unsupported AI provider "${provider}".`);
 }
 
+export function normalizeForInjectionInspection(raw: string): string {
+  return raw
+    .normalize("NFKC")
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function stripDangerousHtml(raw: string): string {
   return raw
     .replace(/<\s*script[^>]*>[\s\S]*?<\s*\/\s*script\s*>/gi, "[redacted-script]")
@@ -92,13 +132,33 @@ export function detectPromptInjection(raw: string | null | undefined): {
   matchedPatterns: string[];
 } {
   if (!raw || typeof raw !== "string") return { detected: false, matchedPatterns: [] };
+  const normalized = normalizeForInjectionInspection(raw);
   const matches: string[] = [];
   for (const re of PROMPT_INJECTION_PATTERNS) {
-    if (re.test(raw)) {
+    if (re.test(normalized)) {
       matches.push(re.source);
     }
   }
-  return { detected: matches.length > 0, matchedPatterns: matches };
+  // Also inspect inline base64 payloads if someone encodes English/Spanish override text
+  const b64Candidates = normalized.match(/[A-Za-z0-9+/]{24,}={0,2}/g) ?? [];
+  for (const token of b64Candidates.slice(0, 4)) {
+    try {
+      const decoded = Buffer.from(token, "base64").toString("utf8");
+      if (/^[\x20-\x7E\s]{12,}$/.test(decoded)) {
+        const normDec = normalizeForInjectionInspection(decoded);
+        for (const re of PROMPT_INJECTION_PATTERNS) {
+          if (re.test(normDec)) {
+            matches.push(`base64:${re.source}`);
+            break;
+          }
+        }
+      }
+    } catch {
+      // ignore invalid base64
+    }
+  }
+
+  return { detected: matches.length > 0, matchedPatterns: Array.from(new Set(matches)) };
 }
 
 export function sanitizeUntrustedText(raw: string | null | undefined, maxLen = 200): string {
@@ -134,7 +194,6 @@ export function validateAndSanitizeAiJson(rawText: string): {
     return { ok: false, reason: "AI response exceeded maximum allowed size (16 KB)." };
   }
 
-  // Strip optional markdown code fences if a remote provider wraps JSON
   const cleaned = rawText
     .trim()
     .replace(/^```(?:json)?\s*/i, "")
@@ -216,14 +275,70 @@ export interface GroundingContext {
   allowedAddresses: string[];
   allowedNumbersAda: number[];
   allowedSignalCodes: string[];
+  triggeredSignalCodes?: string[];
+  allowedEvidenceIds?: string[];
   connectedAuthority: string;
   requiredAuthority: string;
+  authorizationEpoch?: string;
+  primaryProvenance?: string;
   historySufficient: boolean;
 }
 
+const CONTROLLED_EVIDENCE_BASE = [
+  "EVID_CAPITAL",
+  "EVID_MAOB_INITIAL",
+  "EVID_MAOB_REMAINING",
+  "EVID_REQUESTED_AMOUNT",
+  "EVID_PROJECTED_MAOB",
+  "EVID_EPOCH",
+  "EVID_AUTHORITY",
+  "EVID_RECIPIENT",
+  "EVID_SETTINGS_PAUSE",
+  "EVID_ONCHAIN_EVAL",
+  "EVID_HISTORY",
+  "EVID_PROVENANCE",
+  // Telemetry JSON paths naturally emitted by small models
+  "financialStateAda",
+  "financialStateAda.vaultCapitalAda",
+  "financialStateAda.initialEpochMaobAda",
+  "financialStateAda.remainingMaobBeforeAda",
+  "financialStateAda.requestedAmountAda",
+  "financialStateAda.projectedMaobAfterAda",
+  "authority",
+  "authority.connected",
+  "authority.required",
+  "settingsPaused",
+  "authorizationEpoch",
+  "primaryDataProvenance",
+  "onChainValidation",
+  "onChainValidation.reviewState",
+  "onChainValidation.passed",
+  "behavioralContext",
+  "behavioralContext.historyCount",
+  "behavioralContext.historySufficient",
+  "behavioralContext.rejectedAttemptsLast30m",
+  "behavioralContext.recentEvents",
+  "deterministicBaseline",
+  "deterministicBaseline.score",
+  "deterministicBaseline.severity",
+  "deterministicBaseline.triggeredSignals",
+];
+
 /**
- * Anti-hallucination factual grounding verification (AI025, AI031).
- * Checks addresses, large financial figures, and claimed authority roles against real input.
+ * Strengthened Anti-Hallucination Factual Grounding Verification (QA008-03 / SEC060-SEC063).
+ *
+ * Validates:
+ * 1. Bech32 addresses against allowedAddresses.
+ * 2. Exact ADA financial quantities (including fabricated numbers BELOW vault capital!).
+ * 3. Active signal codes vs actually triggered signals.
+ * 4. Controlled evidenceReferences against known evidence IDs / telemetry fields / triggered signals.
+ * 5. Connected/required authority roles.
+ * 6. Authorization epoch numbers.
+ * 7. Provenance truthfulness (unverified/client-declared/synthetic cannot be claimed as confirmed on-chain).
+ * 8. Insufficient history cannot be equated with absence of fraud or established history.
+ *
+ * Note: Heuristic factual verification reduces verifiable hallucinations; it does not
+ * guarantee elimination of every subtle semantic LLM error.
  */
 export function verifyAiGrounding(
   parsed: ParsedAiOutput,
@@ -247,23 +362,66 @@ export function verifyAiGrounding(
     }
   }
 
-  // 2. Check ADA financial quantities cited by LLM (e.g. "50000 tADA" or "999999 ADA")
+  // 2. Check ALL ADA financial quantities cited by LLM — INCLUDING amounts smaller than capital! (SEC060)
   const adaMatches = Array.from(fullText.matchAll(/(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\b/gi));
-  const maxAllowedAda = Math.max(100, ...ctx.allowedNumbersAda);
   for (const m of adaMatches) {
     const num = Number(m[1].replace(/,/g, ""));
     if (!Number.isFinite(num)) continue;
     const matchesKnown = ctx.allowedNumbersAda.some(
-      (allowed) => Math.abs(allowed - num) <= Math.max(0.5, allowed * 0.02),
+      (allowed) => Math.abs(allowed - num) <= Math.max(0.05, allowed * 0.01),
     );
-    if (!matchesKnown && num > maxAllowedAda * 1.1) {
+    if (!matchesKnown) {
       warnings.push(
-        `HALLUCINATED_FINANCIAL_AMOUNT: model cited "${m[0]}" exceeding any known vault/MAOB/request amount.`,
+        `HALLUCINATED_FINANCIAL_AMOUNT: model cited "${m[0]}" which does not match any verified capital/MAOB/request/history figure.`,
       );
     }
   }
 
-  // 3. Check if model falsely claims another authority is connected
+  // 3. Check evidenceReferences against controlled evidence IDs, triggered signals, and known telemetry paths (SEC061)
+  const triggeredSet = new Set(ctx.triggeredSignalCodes ?? ctx.allowedSignalCodes);
+  const allSignalsSet = new Set(ctx.allowedSignalCodes);
+  const allowedEvidenceSet = new Set<string>([
+    ...CONTROLLED_EVIDENCE_BASE.map((s) => s.toLowerCase()),
+    ...(ctx.allowedEvidenceIds ?? []).map((s) => s.toLowerCase()),
+    ...Array.from(triggeredSet).map((s) => s.toLowerCase()),
+  ]);
+
+  for (const ref of parsed.evidenceReferences) {
+    const cleanRef = ref.trim();
+    const lowerRef = cleanRef.toLowerCase();
+    // If ref names a known signal code that did NOT trigger, flag immediately
+    if (allSignalsSet.has(cleanRef) && !triggeredSet.has(cleanRef)) {
+      warnings.push(
+        `UNTRIGGERED_SIGNAL_REFERENCE: model cited signal "${cleanRef}" in evidenceReferences, but it was not triggered.`,
+      );
+      continue;
+    }
+    // Check whether ref matches any controlled evidence ID, triggered signal, or known telemetry path prefix
+    const recognized =
+      allowedEvidenceSet.has(lowerRef) ||
+      Array.from(allowedEvidenceSet).some(
+        (valid) => lowerRef === valid || lowerRef.startsWith(`${valid}:`) || lowerRef.startsWith(`${valid}=`),
+      );
+    if (!recognized) {
+      warnings.push(
+        `UNVERIFIED_EVIDENCE_REFERENCE: evidence reference "${cleanRef.slice(0, 64)}" is not in the controlled telemetry/evidence catalog.`,
+      );
+    }
+  }
+
+  // 4. Check detectedPatterns does not assert untriggered RiskSignalCodes (SEC061)
+  if (ctx.triggeredSignalCodes) {
+    for (const pat of parsed.detectedPatterns) {
+      const upperPat = pat.trim().toUpperCase();
+      if (allSignalsSet.has(upperPat) && !triggeredSet.has(upperPat)) {
+        warnings.push(
+          `HALLUCINATED_TRIGGERED_SIGNAL: model reported "${upperPat}" as detected, but it did not trigger.`,
+        );
+      }
+    }
+  }
+
+  // 5. Check authority role claims (SEC062)
   const roles = [
     "OPERATOR",
     "RENEWAL_AUTHORITY",
@@ -273,32 +431,78 @@ export function verifyAiGrounding(
   for (const role of roles) {
     if (
       role !== ctx.connectedAuthority &&
-      role !== ctx.requiredAuthority &&
-      new RegExp(`connected\\s+(?:wallet|authority)\\s+is\\s+${role}`, "i").test(fullText)
+      new RegExp(
+        `(?:connected\\s+(?:wallet|authority|role)|authorized\\s+by|initiated\\s+by|signed\\s+by)\\s+(?:is\\s+)?${role}`,
+        "i",
+      ).test(fullText)
     ) {
       warnings.push(
-        `HALLUCINATED_AUTHORITY: model claimed connected authority is ${role} (actual: ${ctx.connectedAuthority}).`,
+        `HALLUCINATED_AUTHORITY: model claimed actor is ${role} (actual connected: ${ctx.connectedAuthority}).`,
       );
     }
   }
 
-  // 4. If history is insufficient, reject claims of an established long history
+  // 6. Check authorization epoch claims (SEC062)
+  if (ctx.authorizationEpoch && /^\d+$/.test(ctx.authorizationEpoch)) {
+    const epochMatches = Array.from(fullText.matchAll(/\b(?:authorization\s+)?epoch\s*[:#]?\s*(\d+)\b/gi));
+    for (const em of epochMatches) {
+      if (em[1] !== ctx.authorizationEpoch) {
+        warnings.push(
+          `HALLUCINATED_EPOCH: model cited epoch ${em[1]} (actual epoch: ${ctx.authorizationEpoch}).`,
+        );
+      }
+    }
+  }
+
+  // 7. Check provenance claims when source is NOT confirmed on-chain (SEC062)
   if (
-    !ctx.historySufficient &&
-    /(?:extensive|long|established|10\+|dozens of)\s+historical\s+(?:spend|transaction)/i.test(
-      fullText,
+    ctx.primaryProvenance &&
+    ["CLIENT_DECLARED", "UNVERIFIED", "UNVERIFIABLE", "SYNTHETIC_SCENARIO"].includes(
+      ctx.primaryProvenance,
     )
   ) {
-    warnings.push(
-      "HALLUCINATED_HISTORY: model claimed established transaction history despite INSUFFICIENT_HISTORY.",
-    );
+    if (
+      /\b(?:confirmed\s+on[- ]chain|verified\s+on\s+cardano\s+(?:preprod|mainnet)|on[- ]chain\s+confirmed)\b/i.test(
+        parsed.contextualExplanation,
+      )
+    ) {
+      warnings.push(
+        `HALLUCINATED_PROVENANCE: model claimed on-chain confirmation while provenance is ${ctx.primaryProvenance}.`,
+      );
+    }
+  }
+
+  // 8. Insufficient history checks (SEC063):
+  //    Never allow established history claims OR equating missing history with absence of fraud!
+  if (!ctx.historySufficient) {
+    if (
+      /(?:extensive|long|established|10\+|dozens of)\s+historical\s+(?:spend|transaction)/i.test(
+        fullText,
+      )
+    ) {
+      warnings.push(
+        "HALLUCINATED_HISTORY: model claimed established transaction history despite INSUFFICIENT_HISTORY.",
+      );
+    }
+    if (
+      /(?:lack\s+of\s+(?:sufficient\s+)?(?:data|history)|insufficient\s+history|no\s+(?:prior|verified)\s+(?:history|spends?))[^.]{0,90}(?:leading\s+to\s+(?:a\s+)?low\s+risk|means?\s+no\s+fraud|absence\s+of\s+fraud|indicates?\s+(?:safe|legitimate|no\s+risk)|low\s+risk\s+of\s+fraud)/i.test(
+        parsed.contextualExplanation,
+      ) ||
+      /(?:sin\s+historial|falta\s+de\s+historial)[^.]{0,80}(?:ausencia\s+de\s+fraude|sin\s+riesgo|bajo\s+riesgo\s+de\s+fraude)/i.test(
+        parsed.contextualExplanation,
+      )
+    ) {
+      warnings.push(
+        "INSUFFICIENT_HISTORY_MISINTERPRETED: model equated lack of history with low/absent fraud risk.",
+      );
+    }
   }
 
   return { ok: warnings.length === 0, warnings };
 }
 
 /**
- * Guarantees Cardano on-chain policy ALWAYS prevails over AI recommendations (AI024, AI032).
+ * Guarantees Cardano on-chain policy ALWAYS prevails over AI recommendations (AI024, AI032, SEC064).
  */
 export function reconcileAiWithOnChainPolicy(params: {
   aiSeverity: RiskSeverity;

@@ -1,6 +1,7 @@
 import type {
   AuthorityRole,
   DataProvenance,
+  HistoricalEventStatus,
   ReviewState,
   RiskFactor,
   RiskRecommendation,
@@ -19,6 +20,10 @@ export interface HistoricalVaultEvent {
   timestampMs: number;
   txHash?: string | null;
   provenance: DataProvenance;
+  status?: HistoricalEventStatus;
+  confirmedAtMs?: number | null;
+  blockHash?: string | null;
+  slot?: number | null;
 }
 
 export interface RejectedAttemptEvent {
@@ -62,6 +67,8 @@ export interface DeterministicRiskInput {
   rejectedAttempts: RejectedAttemptEvent[];
   syntheticScenarioId?: string | null;
   untrustedMemo?: string | null;
+  verifiedServerSide?: boolean;
+  clientDeclaredDiscrepancies?: string[];
 }
 
 export interface DeterministicRiskOutput {

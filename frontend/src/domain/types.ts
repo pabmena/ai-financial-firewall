@@ -334,10 +334,15 @@ export type RiskRecommendation =
 
 export type DataProvenance =
   | "ON_CHAIN_CONFIRMED"
+  | "DEVNET_CONFIRMED"
   | "DEVNET_LIVE"
+  | "VERIFIED_PREFLIGHT"
+  | "CLIENT_DECLARED"
   | "HISTORICAL_EVIDENCE"
   | "SYNTHETIC_SCENARIO"
   | "INSUFFICIENT_HISTORY"
+  | "INSUFFICIENT_DATA"
+  | "UNVERIFIED"
   | "UNVERIFIABLE";
 
 export type AiProviderStatus =
@@ -346,9 +351,17 @@ export type AiProviderStatus =
   | "AI_TIMEOUT"
   | "AI_UNAVAILABLE"
   | "INVALID_AI_RESPONSE"
+  | "AI_UNTRUSTED_OUTPUT"
   | "INSUFFICIENT_DATA"
   | "STALE_ASSESSMENT"
   | "DETERMINISTIC_ONLY";
+
+export type HistoricalEventStatus =
+  | "SUBMITTED"
+  | "PENDING"
+  | "CONFIRMED"
+  | "REJECTED"
+  | "UNKNOWN";
 
 export type RiskSignalCode =
   | "MAOB_UTILIZATION_RATIO"
@@ -432,6 +445,8 @@ export interface AiContextualAssessment {
   contradictionNote: string | null;
   groundingVerified: boolean;
   groundingWarnings: string[];
+  untrustedOutput?: boolean;
+  untrustedReason?: string | null;
   provider: string;
   modelId: string;
   modelVersion: string;
@@ -474,6 +489,8 @@ export interface RiskAssessmentResult {
   };
   provenance: {
     primarySource: DataProvenance;
+    verifiedServerSide?: boolean;
+    clientDeclaredDiscrepancies?: string[];
     historyCount: number;
     historySufficient: boolean;
     rejectedAttemptsCount: number;

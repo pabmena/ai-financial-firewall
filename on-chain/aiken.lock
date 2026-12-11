@@ -11,6 +11,11 @@ name = "input-output-hk/contracts-library-aiken"
 version = "v0.1.0"
 source = "github"
 
+[[requirements]]
+name = "aiken-lang/fuzz"
+version = "v3"
+source = "github"
+
 [[packages]]
 name = "aiken-lang/stdlib"
 version = "v4.0.0"
@@ -23,4 +28,11 @@ version = "v0.1.0"
 requirements = []
 source = "github"
 
+[[packages]]
+name = "aiken-lang/fuzz"
+version = "v3"
+requirements = []
+source = "github"
+
 [etags]
+"aiken-lang/fuzz@v3" = [{ secs_since_epoch = 1797001829, nanos_since_epoch = 228391375 }, "e50b4b551afc5ca73975315ef1e73e587f73fe0570396ecc58e293d512e62f30"]
