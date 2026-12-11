@@ -15,12 +15,18 @@ export type PreflightSessionRecord = {
   operation: string;
   network: "preprod" | "devnet";
   vaultAddress: string | null;
+  vaultPolicyId?: string | null;
   vaultUtxoRef: string | null;
+  authorizationEpoch?: string | null;
+  amountLovelace?: string | null;
+  recipientAddress?: string | null;
   payerAddress: string;
   built: ServerBuiltTx;
   inspection: TxInspection;
   pendingVaultManifest?: Record<string, unknown>;
   pendingSettingsManifest?: Record<string, unknown>;
+  riskAssessmentId?: string | null;
+  riskInputFingerprint?: string | null;
 };
 
 export const DEFAULT_PREFLIGHT_TTL_MS = 5 * 60 * 1000;

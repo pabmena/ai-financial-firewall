@@ -36,7 +36,18 @@ import {
 } from "ai-financial-firewall-off-chain";
 
 import { resolveNetwork } from "ai-financial-firewall-off-chain/node";
+import type {
+  AuthorityRole,
+  DataProvenance,
+  ReviewState,
+  RiskAssessmentResult,
+} from "../src/domain/types.js";
 import { PreflightSessionStore } from "./preflight-store.js";
+import {
+  AiRiskSentinelService,
+  COMPETITIVE_DEMO_SCENARIOS,
+} from "./risk/sentinel-service.js";
+import { resolveAiProviderConfig } from "./risk/ai-provider.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIR = path.resolve(__dirname, "..");
@@ -177,6 +188,7 @@ export interface CreateAppOptions {
   tokenConfiguredOverride?: boolean;
   preflightTtlMs?: number;
   customNetworkInput?: ServerNetworkInput;
+  sentinelServiceOverride?: AiRiskSentinelService;
 }
 
 /**
@@ -235,9 +247,31 @@ export function createApp(options: CreateAppOptions = {}) {
   const tokenConfigured = defaults.tokenConfigured;
 
   const preflightStore = new PreflightSessionStore(options.preflightTtlMs);
+  const sentinelService = options.sentinelServiceOverride ?? new AiRiskSentinelService();
   let lastLiveVaultPayload: Record<string, unknown> | null = null;
+  let lastLiveVaultFetchedAtMs = Date.now();
   let cachedDevnetNetwork: ServerNetworkInput | null =
     options.customNetworkInput ?? null;
+
+  const primaryProvenance: DataProvenance =
+    ACTIVE_NETWORK === "preprod" ? "ON_CHAIN_CONFIRMED" : "DEVNET_LIVE";
+
+  function parseRoleFromRequest(
+    raw: unknown,
+    fallback: AuthorityRole,
+  ): AuthorityRole {
+    if (
+      raw === "OPERATOR" ||
+      raw === "RENEWAL_AUTHORITY" ||
+      raw === "RECOVERY_AUTHORITY" ||
+      raw === "SETTINGS_AUTHORITY" ||
+      raw === "UNPRIVILEGED" ||
+      raw === "READ_ONLY"
+    ) {
+      return raw;
+    }
+    return fallback;
+  }
 
   async function getMeshNetworkInput(): Promise<ServerNetworkInput> {
     if (ACTIVE_NETWORK === "preprod") return "preprod";
@@ -460,6 +494,7 @@ export function createApp(options: CreateAppOptions = {}) {
       };
 
       lastLiveVaultPayload = payload;
+      lastLiveVaultFetchedAtMs = Date.now();
       return res.type("application/json").send(safeJsonStringify(payload));
     } catch (err) {
       const classified = classifyError(err);
@@ -1129,21 +1164,123 @@ export function createApp(options: CreateAppOptions = {}) {
       if (operation === "spend") {
         const amountLovelace = validatePositiveLovelace(body.amountLovelace, "amountLovelace");
         const recipientAddress = validateTestnetAddress(body.recipientAddress, "recipientAddress");
+        const connectedRole = parseRoleFromRequest(body.connectedAuthority, "OPERATOR");
+        const initiatorKeyHash =
+          typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+            ? body.initiatorKeyHash.trim().toLowerCase()
+            : activeVaultManifest.roles.operatorKeyHash;
+        const skipAi = Boolean(body.skipAi);
+        const untrustedMemo =
+          typeof body.untrustedMemo === "string" ? body.untrustedMemo : undefined;
+
         if (snap.settings?.paused) {
-          return res.status(400).json({
-            ok: false,
+          sentinelService.recordRejectedAttempt({
+            vaultPolicyId: snap.scripts.policyId,
+            operation: "spend",
+            reason: "Protocol paused",
             reviewState: "PROTOCOL_PAUSED",
-            category: "VALIDATOR_PHASE2",
-            error: "Protocol Settings pause_protocol is TRUE. Ordinary Spend is blocked on-chain.",
+            timestampMs: Date.now(),
+            provenance: primaryProvenance,
           });
+          const riskAssessment = await sentinelService.assess(
+            {
+              requestId: `pf_rej_${Date.now()}`,
+              vaultPolicyId: snap.scripts.policyId,
+              authorizationEpoch: snap.datum.epoch.toString(),
+              operation: "spend",
+              requestedAmountLovelace: amountLovelace,
+              remainingMaobLovelace: snap.datum.remainingBudget,
+              initialMaobLovelace: snap.datum.initialBudget,
+              vaultCapitalLovelace: snap.capitalLovelace,
+              recipientAddress,
+              initiatorKeyHash,
+              connectedAuthority: connectedRole,
+              requiredAuthority: "OPERATOR",
+              settingsPaused: true,
+              vaultUtxoRef: snap.utxoRef,
+              txBodyHash: null,
+              preflightId: null,
+              reviewState: "PROTOCOL_PAUSED",
+              evaluationKind: "OFFCHAIN_PREFLIGHT",
+              evaluationPassed: false,
+              evaluationMessage:
+                "Protocol Settings pause_protocol is TRUE. Ordinary Spend is blocked on-chain.",
+              requestedAtMs: Date.now(),
+              dataFetchedAtMs: Date.now(),
+              network: ACTIVE_NETWORK,
+              primarySource: primaryProvenance,
+              staleUtxoDetected: false,
+              networkMismatchDetected: false,
+              providerInconsistent: false,
+              history: [],
+              rejectedAttempts: [],
+              untrustedMemo,
+            },
+            { skipAi },
+          );
+          return res.status(400).type("application/json").send(
+            safeJsonStringify({
+              ok: false,
+              reviewState: "PROTOCOL_PAUSED",
+              category: "VALIDATOR_PHASE2",
+              error: "Protocol Settings pause_protocol is TRUE. Ordinary Spend is blocked on-chain.",
+              riskAssessment,
+            }),
+          );
         }
         if (amountLovelace > snap.datum.remainingBudget) {
-          return res.status(400).json({
-            ok: false,
+          sentinelService.recordRejectedAttempt({
+            vaultPolicyId: snap.scripts.policyId,
+            operation: "spend",
+            reason: "Requested debit exceeds remaining MAOB",
             reviewState: "INSUFFICIENT_BUDGET",
-            category: "VALIDATOR_PHASE2",
-            error: `Requested debit (${amountLovelace.toString()} lovelace) exceeds remaining MAOB (${snap.datum.remainingBudget.toString()} lovelace).`,
+            timestampMs: Date.now(),
+            provenance: primaryProvenance,
           });
+          const riskAssessment = await sentinelService.assess(
+            {
+              requestId: `pf_rej_${Date.now()}`,
+              vaultPolicyId: snap.scripts.policyId,
+              authorizationEpoch: snap.datum.epoch.toString(),
+              operation: "spend",
+              requestedAmountLovelace: amountLovelace,
+              remainingMaobLovelace: snap.datum.remainingBudget,
+              initialMaobLovelace: snap.datum.initialBudget,
+              vaultCapitalLovelace: snap.capitalLovelace,
+              recipientAddress,
+              initiatorKeyHash,
+              connectedAuthority: connectedRole,
+              requiredAuthority: "OPERATOR",
+              settingsPaused: snap.settings?.paused ?? false,
+              vaultUtxoRef: snap.utxoRef,
+              txBodyHash: null,
+              preflightId: null,
+              reviewState: "INSUFFICIENT_BUDGET",
+              evaluationKind: "OFFCHAIN_PREFLIGHT",
+              evaluationPassed: false,
+              evaluationMessage: `Requested debit (${amountLovelace.toString()} lovelace) exceeds remaining MAOB (${snap.datum.remainingBudget.toString()} lovelace).`,
+              requestedAtMs: Date.now(),
+              dataFetchedAtMs: Date.now(),
+              network: ACTIVE_NETWORK,
+              primarySource: primaryProvenance,
+              staleUtxoDetected: false,
+              networkMismatchDetected: false,
+              providerInconsistent: false,
+              history: [],
+              rejectedAttempts: [],
+              untrustedMemo,
+            },
+            { skipAi },
+          );
+          return res.status(400).type("application/json").send(
+            safeJsonStringify({
+              ok: false,
+              reviewState: "INSUFFICIENT_BUDGET",
+              category: "VALIDATOR_PHASE2",
+              error: `Requested debit (${amountLovelace.toString()} lovelace) exceeds remaining MAOB (${snap.datum.remainingBudget.toString()} lovelace).`,
+              riskAssessment,
+            }),
+          );
         }
         const settingsUtxoInfo = await vaultService.readSettings(settingsRef);
         if (!settingsUtxoInfo) {
@@ -1167,11 +1304,52 @@ export function createApp(options: CreateAppOptions = {}) {
           operation,
           network: ACTIVE_NETWORK,
           vaultAddress: snap.scripts.vaultAddress,
+          vaultPolicyId: snap.scripts.policyId,
           vaultUtxoRef: snap.utxoRef,
+          authorizationEpoch: snap.datum.epoch.toString(),
+          amountLovelace: amountLovelace.toString(),
+          recipientAddress,
           payerAddress,
           built,
           inspection,
         });
+        const riskAssessment = await sentinelService.assess(
+          {
+            requestId: session.preflightId,
+            vaultPolicyId: snap.scripts.policyId,
+            authorizationEpoch: snap.datum.epoch.toString(),
+            operation: "spend",
+            requestedAmountLovelace: amountLovelace,
+            remainingMaobLovelace: snap.datum.remainingBudget,
+            initialMaobLovelace: snap.datum.initialBudget,
+            vaultCapitalLovelace: snap.capitalLovelace,
+            recipientAddress,
+            initiatorKeyHash,
+            connectedAuthority: connectedRole,
+            requiredAuthority: "OPERATOR",
+            settingsPaused: snap.settings?.paused ?? false,
+            vaultUtxoRef: snap.utxoRef,
+            txBodyHash: built.txHash,
+            preflightId: session.preflightId,
+            reviewState: "READY_FOR_SIGNATURE",
+            evaluationKind: "PLUTUS_V3_REAL",
+            evaluationPassed: true,
+            evaluationMessage: "Plutus V3 spend validator evaluated successfully.",
+            requestedAtMs: Date.now(),
+            dataFetchedAtMs: Date.now(),
+            network: ACTIVE_NETWORK,
+            primarySource: primaryProvenance,
+            staleUtxoDetected: false,
+            networkMismatchDetected: false,
+            providerInconsistent: false,
+            history: [],
+            rejectedAttempts: [],
+            untrustedMemo,
+          },
+          { skipAi },
+        );
+        session.riskAssessmentId = riskAssessment.requestId;
+        session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
@@ -1184,6 +1362,7 @@ export function createApp(options: CreateAppOptions = {}) {
             requiredSigners: inspection.requiredSigners,
             collateralRef: collateralCheck.selectedCollateralRef,
             vaultUtxoRef: snap.utxoRef,
+            riskAssessment,
             evaluation: {
               kind: "PLUTUS_V3_REAL",
               passed: true,
@@ -1205,6 +1384,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
       if (operation === "deposit") {
         const amountLovelace = validatePositiveLovelace(body.amountLovelace, "amountLovelace");
+        const skipAi = Boolean(body.skipAi);
         const { built, nextDatum, nextCapitalLovelace } = await contract.buildDeposit({
           config,
           payerWallet: readOnlyWallet,
@@ -1216,11 +1396,49 @@ export function createApp(options: CreateAppOptions = {}) {
           operation,
           network: ACTIVE_NETWORK,
           vaultAddress: snap.scripts.vaultAddress,
+          vaultPolicyId: snap.scripts.policyId,
           vaultUtxoRef: snap.utxoRef,
+          authorizationEpoch: snap.datum.epoch.toString(),
+          amountLovelace: amountLovelace.toString(),
           payerAddress,
           built,
           inspection,
         });
+        const riskAssessment = await sentinelService.assess(
+          {
+            requestId: session.preflightId,
+            vaultPolicyId: snap.scripts.policyId,
+            authorizationEpoch: snap.datum.epoch.toString(),
+            operation: "deposit",
+            requestedAmountLovelace: amountLovelace,
+            remainingMaobLovelace: snap.datum.remainingBudget,
+            initialMaobLovelace: snap.datum.initialBudget,
+            vaultCapitalLovelace: snap.capitalLovelace,
+            initiatorKeyHash: activeVaultManifest.roles.operatorKeyHash,
+            connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "OPERATOR"),
+            requiredAuthority: "OPERATOR",
+            settingsPaused: snap.settings?.paused ?? false,
+            vaultUtxoRef: snap.utxoRef,
+            txBodyHash: built.txHash,
+            preflightId: session.preflightId,
+            reviewState: "READY_FOR_SIGNATURE",
+            evaluationKind: "PLUTUS_V3_REAL",
+            evaluationPassed: true,
+            evaluationMessage: "Plutus V3 deposit validator evaluated successfully (MAOB unchanged per INV04).",
+            requestedAtMs: Date.now(),
+            dataFetchedAtMs: Date.now(),
+            network: ACTIVE_NETWORK,
+            primarySource: primaryProvenance,
+            staleUtxoDetected: false,
+            networkMismatchDetected: false,
+            providerInconsistent: false,
+            history: [],
+            rejectedAttempts: [],
+          },
+          { skipAi },
+        );
+        session.riskAssessmentId = riskAssessment.requestId;
+        session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
@@ -1233,6 +1451,7 @@ export function createApp(options: CreateAppOptions = {}) {
             requiredSigners: inspection.requiredSigners,
             collateralRef: collateralCheck.selectedCollateralRef,
             vaultUtxoRef: snap.utxoRef,
+            riskAssessment,
             evaluation: {
               kind: "PLUTUS_V3_REAL",
               passed: true,
@@ -1257,6 +1476,7 @@ export function createApp(options: CreateAppOptions = {}) {
           body.newBudgetLovelace,
           "newBudgetLovelace",
         );
+        const skipAi = Boolean(body.skipAi);
         const { built, nextDatum, nextCapitalLovelace } = await contract.buildRenewBudget({
           config,
           payerWallet: readOnlyWallet,
@@ -1268,11 +1488,49 @@ export function createApp(options: CreateAppOptions = {}) {
           operation,
           network: ACTIVE_NETWORK,
           vaultAddress: snap.scripts.vaultAddress,
+          vaultPolicyId: snap.scripts.policyId,
           vaultUtxoRef: snap.utxoRef,
+          authorizationEpoch: snap.datum.epoch.toString(),
+          amountLovelace: newBudgetLovelace.toString(),
           payerAddress,
           built,
           inspection,
         });
+        const riskAssessment = await sentinelService.assess(
+          {
+            requestId: session.preflightId,
+            vaultPolicyId: snap.scripts.policyId,
+            authorizationEpoch: snap.datum.epoch.toString(),
+            operation: "renew_budget",
+            requestedAmountLovelace: newBudgetLovelace,
+            remainingMaobLovelace: snap.datum.remainingBudget,
+            initialMaobLovelace: snap.datum.initialBudget,
+            vaultCapitalLovelace: snap.capitalLovelace,
+            initiatorKeyHash: activeVaultManifest.roles.renewalAuthorityKeyHash,
+            connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "RENEWAL_AUTHORITY"),
+            requiredAuthority: "RENEWAL_AUTHORITY",
+            settingsPaused: snap.settings?.paused ?? false,
+            vaultUtxoRef: snap.utxoRef,
+            txBodyHash: built.txHash,
+            preflightId: session.preflightId,
+            reviewState: "READY_FOR_SIGNATURE",
+            evaluationKind: "PLUTUS_V3_REAL",
+            evaluationPassed: true,
+            evaluationMessage: "Plutus V3 RenewBudget validator evaluated successfully.",
+            requestedAtMs: Date.now(),
+            dataFetchedAtMs: Date.now(),
+            network: ACTIVE_NETWORK,
+            primarySource: primaryProvenance,
+            staleUtxoDetected: false,
+            networkMismatchDetected: false,
+            providerInconsistent: false,
+            history: [],
+            rejectedAttempts: [],
+          },
+          { skipAi },
+        );
+        session.riskAssessmentId = riskAssessment.requestId;
+        session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
@@ -1285,6 +1543,7 @@ export function createApp(options: CreateAppOptions = {}) {
             requiredSigners: inspection.requiredSigners,
             collateralRef: collateralCheck.selectedCollateralRef,
             vaultUtxoRef: snap.utxoRef,
+            riskAssessment,
             evaluation: {
               kind: "PLUTUS_V3_REAL",
               passed: true,
@@ -1305,6 +1564,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
 
       if (operation === "recover") {
+        const skipAi = Boolean(body.skipAi);
         const { built, recoveredLovelace } = await contract.buildRecover({
           config,
           payerWallet: readOnlyWallet,
@@ -1315,11 +1575,51 @@ export function createApp(options: CreateAppOptions = {}) {
           operation,
           network: ACTIVE_NETWORK,
           vaultAddress: snap.scripts.vaultAddress,
+          vaultPolicyId: snap.scripts.policyId,
           vaultUtxoRef: snap.utxoRef,
+          authorizationEpoch: snap.datum.epoch.toString(),
+          amountLovelace: recoveredLovelace.toString(),
+          recipientAddress: config.recoveryDestination,
           payerAddress,
           built,
           inspection,
         });
+        const riskAssessment = await sentinelService.assess(
+          {
+            requestId: session.preflightId,
+            vaultPolicyId: snap.scripts.policyId,
+            authorizationEpoch: snap.datum.epoch.toString(),
+            operation: "recover",
+            requestedAmountLovelace: recoveredLovelace,
+            remainingMaobLovelace: snap.datum.remainingBudget,
+            initialMaobLovelace: snap.datum.initialBudget,
+            vaultCapitalLovelace: snap.capitalLovelace,
+            recipientAddress: config.recoveryDestination,
+            initiatorKeyHash: activeVaultManifest.roles.recoveryAuthorityKeyHash,
+            connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "RECOVERY_AUTHORITY"),
+            requiredAuthority: "RECOVERY_AUTHORITY",
+            settingsPaused: snap.settings?.paused ?? false,
+            vaultUtxoRef: snap.utxoRef,
+            txBodyHash: built.txHash,
+            preflightId: session.preflightId,
+            reviewState: "READY_FOR_SIGNATURE",
+            evaluationKind: "PLUTUS_V3_REAL",
+            evaluationPassed: true,
+            evaluationMessage: "Plutus V3 terminal recovery + state NFT burn evaluated successfully.",
+            requestedAtMs: Date.now(),
+            dataFetchedAtMs: Date.now(),
+            network: ACTIVE_NETWORK,
+            primarySource: primaryProvenance,
+            staleUtxoDetected: false,
+            networkMismatchDetected: false,
+            providerInconsistent: false,
+            history: [],
+            rejectedAttempts: [],
+          },
+          { skipAi },
+        );
+        session.riskAssessmentId = riskAssessment.requestId;
+        session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
@@ -1333,6 +1633,7 @@ export function createApp(options: CreateAppOptions = {}) {
             collateralRef: collateralCheck.selectedCollateralRef,
             vaultUtxoRef: snap.utxoRef,
             fixedRecoveryDestination: config.recoveryDestination,
+            riskAssessment,
             evaluation: {
               kind: "PLUTUS_V3_REAL",
               passed: true,
@@ -1469,6 +1770,28 @@ export function createApp(options: CreateAppOptions = {}) {
       preflightStore.markConsumed(session.preflightId);
       const txHash = await provider.submitTx(finalSignedCbor);
 
+      // Record verified submitted operation in AI Risk Sentinel behavioral history
+      if (
+        session.vaultPolicyId &&
+        session.amountLovelace &&
+        (session.operation === "spend" ||
+          session.operation === "deposit" ||
+          session.operation === "renew_budget" ||
+          session.operation === "recover")
+      ) {
+        sentinelService.recordConfirmedEvent({
+          id: `tx_${txHash.slice(0, 12)}`,
+          vaultPolicyId: session.vaultPolicyId,
+          operation: session.operation,
+          amountLovelace: session.amountLovelace,
+          recipientAddress: session.recipientAddress ?? null,
+          authorizationEpoch: session.authorizationEpoch ?? "1",
+          timestampMs: Date.now(),
+          txHash,
+          provenance: primaryProvenance,
+        });
+      }
+
       return res.json({
         ok: true,
         txHash,
@@ -1546,7 +1869,169 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  return { app, preflightStore };
+  // 9. RUN008 — AI Risk Sentinel Endpoints (Strictly Read-Only, Advisory, Zero Wallet/Submit Access)
+  app.get("/api/sentinel/health", async (_req, res) => {
+    const health = await sentinelService.checkHealth();
+    return res.json(health);
+  });
+
+  app.get("/api/sentinel/history", async (req, res) => {
+    const vaultPolicyId =
+      typeof req.query.vaultPolicyId === "string" && HEX56_RE.test(req.query.vaultPolicyId.trim())
+        ? req.query.vaultPolicyId.trim().toLowerCase()
+        : DEMO_MANIFEST.policyId;
+    const health = await sentinelService.checkHealth();
+    return res.type("application/json").send(
+      safeJsonStringify({
+        ok: true,
+        health,
+        assessments: sentinelService.getRecentAssessments(20),
+        scenarios: COMPETITIVE_DEMO_SCENARIOS.map((s) => ({
+          id: s.id,
+          title: s.title,
+          subtitle: s.subtitle,
+          provenance: s.provenance,
+          narrative: s.narrative,
+        })),
+        vaultHistoryCount: sentinelService.getVaultHistory(vaultPolicyId).length,
+        rejectedAttemptsCount: sentinelService.getRejectedAttempts(vaultPolicyId).length,
+      }),
+    );
+  });
+
+  app.post("/api/sentinel/assess", async (req, res) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const op = String(body.operation ?? "spend").trim();
+      if (!["spend", "deposit", "renew_budget", "recover"].includes(op)) {
+        return res.status(400).json({ ok: false, error: `Unsupported risk assessment operation "${op}".` });
+      }
+      const vaultPolicyId = String(body.vaultPolicyId ?? DEMO_MANIFEST.policyId).trim().toLowerCase();
+      if (!HEX56_RE.test(vaultPolicyId)) {
+        return res.status(400).json({ ok: false, error: "vaultPolicyId must be a 56-char hex string." });
+      }
+      const reqAmt = BigInt(String(body.requestedAmountLovelace ?? "0").replace(/\D/g, "") || "0");
+      const remMaob = BigInt(String(body.remainingMaobLovelace ?? "0").replace(/\D/g, "") || "0");
+      const initMaob = BigInt(
+        String(body.initialMaobLovelace ?? body.remainingMaobLovelace ?? "0").replace(/\D/g, "") || "0",
+      );
+      const cap = BigInt(String(body.vaultCapitalLovelace ?? "0").replace(/\D/g, "") || "0");
+      const recipientAddress =
+        typeof body.recipientAddress === "string" && body.recipientAddress.trim().length > 0
+          ? validateTestnetAddress(body.recipientAddress, "recipientAddress")
+          : null;
+      const reviewState = (typeof body.reviewState === "string"
+        ? body.reviewState
+        : "READY_FOR_SIGNATURE") as ReviewState;
+      const evalPassed = body.evaluationPassed !== false;
+
+      // Record client-reported rejected preflight for telemetry when verified as policy rejection
+      if (!evalPassed && (reviewState === "INSUFFICIENT_BUDGET" || reviewState === "INVALID_AUTHORITY" || reviewState === "PROTOCOL_PAUSED")) {
+        sentinelService.recordRejectedAttempt({
+          vaultPolicyId,
+          operation: op,
+          reason: String(body.evaluationMessage ?? reviewState).slice(0, 140),
+          reviewState,
+          timestampMs: Date.now(),
+          provenance: primaryProvenance,
+        });
+      }
+
+      const assessment: RiskAssessmentResult = await sentinelService.assess(
+        {
+          requestId:
+            typeof body.preflightId === "string" && body.preflightId
+              ? body.preflightId
+              : `assess_${Date.now()}`,
+          vaultPolicyId,
+          authorizationEpoch: String(body.authorizationEpoch ?? "1"),
+          operation: op as "spend" | "deposit" | "renew_budget" | "recover",
+          requestedAmountLovelace: reqAmt,
+          remainingMaobLovelace: remMaob,
+          initialMaobLovelace: initMaob,
+          vaultCapitalLovelace: cap,
+          recipientAddress,
+          initiatorKeyHash:
+            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+              ? body.initiatorKeyHash.trim().toLowerCase()
+              : DEMO_MANIFEST.roles.operatorKeyHash,
+          connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "READ_ONLY"),
+          requiredAuthority: parseRoleFromRequest(body.requiredAuthority, "OPERATOR"),
+          settingsPaused: typeof body.settingsPaused === "boolean" ? body.settingsPaused : false,
+          vaultUtxoRef: typeof body.vaultUtxoRef === "string" ? body.vaultUtxoRef : null,
+          txBodyHash: typeof body.txBodyHash === "string" ? body.txBodyHash : null,
+          preflightId: typeof body.preflightId === "string" ? body.preflightId : null,
+          reviewState,
+          evaluationKind: "OFFCHAIN_PREFLIGHT",
+          evaluationPassed: evalPassed,
+          evaluationMessage: String(body.evaluationMessage ?? "Advisory pre-signature assessment."),
+          requestedAtMs: Date.now(),
+          dataFetchedAtMs: lastLiveVaultFetchedAtMs,
+          network: ACTIVE_NETWORK,
+          primarySource: primaryProvenance,
+          staleUtxoDetected: Boolean(body.staleUtxoDetected),
+          networkMismatchDetected: Boolean(body.networkMismatchDetected),
+          providerInconsistent: Boolean(body.providerInconsistent),
+          history: [],
+          rejectedAttempts: [],
+          untrustedMemo: typeof body.untrustedMemo === "string" ? body.untrustedMemo : undefined,
+        },
+        { skipAi: Boolean(body.skipAi) },
+      );
+
+      return res.type("application/json").send(safeJsonStringify({ ok: true, assessment }));
+    } catch (err) {
+      const classified = classifyError(err);
+      return res.status(400).json({ ok: false, error: classified.sanitizedMessage });
+    }
+  });
+
+  app.post("/api/sentinel/scenario", async (req, res) => {
+    try {
+      const body = req.body as {
+        scenarioId?: string;
+        vaultPolicyId?: string;
+        skipAi?: boolean;
+      };
+      const scenario = COMPETITIVE_DEMO_SCENARIOS.find((s) => s.id === body.scenarioId);
+      if (!scenario) {
+        return res.status(400).json({
+          ok: false,
+          error: "Unknown scenarioId. Use SCENARIO_A, SCENARIO_B, SCENARIO_C, or SCENARIO_D.",
+        });
+      }
+      const policyId =
+        typeof body.vaultPolicyId === "string" && HEX56_RE.test(body.vaultPolicyId.trim())
+          ? body.vaultPolicyId.trim().toLowerCase()
+          : DEMO_MANIFEST.policyId;
+      const input = scenario.buildInput(Date.now(), policyId);
+
+      // Scenario C explicitly demonstrates degraded operation when AI provider fails
+      const configOverride = scenario.simulateAiFailure
+        ? {
+            ...resolveAiProviderConfig({ AI_PROVIDER: "llama_cpp", AI_BASE_URL: "http://127.0.0.1:19999/v1", AI_REQUEST_TIMEOUT_MS: "1200" }),
+          }
+        : undefined;
+
+      const assessment = await sentinelService.assess(input, {
+        skipAi: Boolean(body.skipAi),
+        configOverride,
+      });
+
+      return res.type("application/json").send(
+        safeJsonStringify({
+          ok: true,
+          scenarioId: scenario.id,
+          assessment,
+        }),
+      );
+    } catch (err) {
+      const classified = classifyError(err);
+      return res.status(400).json({ ok: false, error: classified.sanitizedMessage });
+    }
+  });
+
+  return { app, preflightStore, sentinelService };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

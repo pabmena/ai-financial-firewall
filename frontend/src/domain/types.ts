@@ -308,6 +308,7 @@ export interface TransactionReviewPayload {
   pendingSettingsManifest?: PublicSettingsManifest;
   applyAfter?: number;
   isPublicDemoProtected?: boolean;
+  riskAssessment?: RiskAssessmentResult;
 }
 
 export interface LifecycleRecord {
@@ -322,7 +323,7 @@ export interface LifecycleRecord {
   history: Array<{ stage: TxLifecycleStage; atUtc: string; detail: string }>;
 }
 
-// RUN007-F12 — AI Risk Sentinel Typed Contracts (Planned RUN008)
+// RUN007-F12 & RUN008 — AI Risk Sentinel Typed Contracts (Backward Compatible)
 export type RiskSeverity = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
 
 export type RiskRecommendation =
@@ -331,6 +332,42 @@ export type RiskRecommendation =
   | "RECOMMEND_HOLD_AND_VERIFY"
   | "RECOMMEND_SETTINGS_PAUSE";
 
+export type DataProvenance =
+  | "ON_CHAIN_CONFIRMED"
+  | "DEVNET_LIVE"
+  | "HISTORICAL_EVIDENCE"
+  | "SYNTHETIC_SCENARIO"
+  | "INSUFFICIENT_HISTORY"
+  | "UNVERIFIABLE";
+
+export type AiProviderStatus =
+  | "AI_AVAILABLE"
+  | "AI_NOT_CONFIGURED"
+  | "AI_TIMEOUT"
+  | "AI_UNAVAILABLE"
+  | "INVALID_AI_RESPONSE"
+  | "INSUFFICIENT_DATA"
+  | "STALE_ASSESSMENT"
+  | "DETERMINISTIC_ONLY";
+
+export type RiskSignalCode =
+  | "MAOB_UTILIZATION_RATIO"
+  | "TREASURY_EXPOSURE_RATIO"
+  | "RECIPIENT_NOVELTY"
+  | "TRANSACTION_FREQUENCY"
+  | "SPENDING_VELOCITY"
+  | "REPEATED_SMALL_WITHDRAWALS"
+  | "NEAR_BUDGET_EXHAUSTION"
+  | "UNEXPECTED_AMOUNT_DEVIATION"
+  | "REPEATED_REJECTED_ATTEMPTS"
+  | "AUTHORITY_MISMATCH"
+  | "PROTOCOL_PAUSED"
+  | "STALE_UTXO"
+  | "NETWORK_MISMATCH"
+  | "PROVIDER_INCONSISTENCY"
+  | "ANOMALOUS_VALID_SEQUENCE"
+  | "INSUFFICIENT_HISTORY";
+
 export interface RiskFactor {
   code: string;
   title: string;
@@ -338,6 +375,11 @@ export interface RiskFactor {
   observedValue: string;
   baselineThreshold: string;
   explanation: string;
+  severity?: RiskSeverity;
+  dataSource?: DataProvenance;
+  confidence?: "HIGH" | "MEDIUM" | "LOW";
+  triggered?: boolean;
+  correlatedGroup?: string;
 }
 
 export interface RiskAssessmentRequest {
@@ -351,16 +393,53 @@ export interface RiskAssessmentRequest {
   recipientAddress?: string;
   initiatorKeyHash: string;
   requestedAtUtc: string;
+  initialMaobLovelace?: string;
+  connectedAuthority?: AuthorityRole;
+  requiredAuthority?: AuthorityRole;
+  settingsPaused?: boolean | null;
+  vaultUtxoRef?: string | null;
+  txBodyHash?: string | null;
+  preflightId?: string | null;
+  reviewState?: ReviewState;
+  dataFetchedAtUtc?: string;
+  network?: "preprod" | "devnet";
+  staleUtxoDetected?: boolean;
+  networkMismatchDetected?: boolean;
+  providerInconsistent?: boolean;
+  untrustedMemo?: string;
 }
 
 export interface SentinelModelMetadata {
   modelId: string;
   modelVersion: string;
+  provider?: string;
   mode: "ADVISORY_READ_ONLY";
   hasFinancialAuthority: false;
   canSignTransactions: false;
   canModifyMaob: false;
   canBypassValidators: false;
+}
+
+export interface AiContextualAssessment {
+  status: AiProviderStatus;
+  aiSeverity: RiskSeverity | null;
+  contextualExplanation: string | null;
+  detectedPatterns: string[];
+  evidenceReferences: string[];
+  uncertainties: string[];
+  aiRecommendation: RiskRecommendation | null;
+  contradictsOnChainPolicy: boolean;
+  contradictionNote: string | null;
+  groundingVerified: boolean;
+  groundingWarnings: string[];
+  provider: string;
+  modelId: string;
+  modelVersion: string;
+  latencyMs: number | null;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  assessedAtUtc: string;
+  degradedReason: string | null;
 }
 
 export interface RiskAssessmentResult {
@@ -372,4 +451,48 @@ export interface RiskAssessmentResult {
   recommendation: RiskRecommendation;
   assessedAtUtc: string;
   modelMetadata: SentinelModelMetadata;
+  deterministicScore: number;
+  deterministicSeverity: RiskSeverity;
+  deterministicRecommendation: RiskRecommendation;
+  aiStatus: AiProviderStatus;
+  aiAssessment: AiContextualAssessment;
+  onChainValidation: {
+    reviewState: ReviewState;
+    evaluationKind: "PLUTUS_V3_REAL" | "OFFCHAIN_PREFLIGHT";
+    passed: boolean;
+    protocolAuthorityPrevails: true;
+    summary: string;
+  };
+  binding: {
+    preflightId: string | null;
+    txBodyHash: string | null;
+    vaultUtxoRef: string | null;
+    authorizationEpoch: string;
+    inputFingerprint: string;
+    dataAgeMs: number;
+    stale: boolean;
+  };
+  provenance: {
+    primarySource: DataProvenance;
+    historyCount: number;
+    historySufficient: boolean;
+    rejectedAttemptsCount: number;
+    syntheticScenarioId: string | null;
+  };
+  recommendedHumanActions: string[];
+  promptInjectionDetected?: boolean;
+}
+
+export interface SentinelHealthStatus {
+  ok: boolean;
+  status: AiProviderStatus;
+  provider: string;
+  modelId: string;
+  modelVersion: string;
+  configured: boolean;
+  reachable: boolean;
+  latencyMs: number | null;
+  checkedAtUtc: string;
+  costTier: "USD_0_LOCAL_OPEN_WEIGHTS" | "USD_0_FREE_TIER_API" | "DETERMINISTIC_ONLY";
+  detail: string;
 }
