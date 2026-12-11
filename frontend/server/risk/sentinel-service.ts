@@ -12,6 +12,7 @@ import {
   invokeGenuineAiProvider,
   probeAiProviderHealth,
   resolveAiProviderConfig,
+  warmUpAiProvider,
   type FetchLike,
 } from "./ai-provider.js";
 import {
@@ -45,6 +46,26 @@ export const MAX_EVENTS_PER_VAULT = 200;
 export const MAX_ASSESSMENT_HISTORY = 50;
 export const MAX_PREFLIGHT_ASSESSMENTS = 200;
 export const MAX_SECURITY_EVENTS = 100;
+export const MAX_ASYNC_ASSESSMENTS = 200;
+export const MAX_ASYNC_AI_QUEUE = 16;
+export const MAX_CONCURRENT_ASYNC_AI = 2;
+
+interface AsyncAiJob {
+  assessmentId: string;
+  vaultPolicyId: string;
+  inputFingerprint: string;
+  preflightId: string | null;
+  isSynthetic: boolean;
+  injectionDetected: boolean;
+  enrichedInput: DeterministicRiskInput;
+  det: ReturnType<typeof evaluateDeterministicRisk>;
+  activeConfig: AiProviderRuntimeConfig;
+  controller: AbortController;
+  cancelled: boolean;
+  cancelReason: string | null;
+  queuedAtUtc: string;
+  resolveWaiters: Array<(res: RiskAssessmentResult) => void>;
+}
 
 export interface SecurityAuditEvent {
   id: string;
@@ -350,11 +371,27 @@ export class AiRiskSentinelService {
   private readonly assessmentHistory: RiskAssessmentResult[] = [];
   private readonly syntheticAssessmentHistory: RiskAssessmentResult[] = [];
   private readonly preflightAssessments = new Map<string, RiskAssessmentResult>();
+  private readonly assessmentsById = new Map<string, RiskAssessmentResult>();
+  private readonly activeJobs = new Map<string, AsyncAiJob>();
+  private readonly pendingQueue: AsyncAiJob[] = [];
+  private runningAsyncWorkers = 0;
+  private readonly maxConcurrentAsyncJobs: number;
+  private readonly maxAsyncQueueSize: number;
   private readonly securityEvents: SecurityAuditEvent[] = [];
 
-  constructor(options?: { config?: AiProviderRuntimeConfig; fetchImpl?: FetchLike }) {
+  constructor(options?: {
+    config?: AiProviderRuntimeConfig;
+    fetchImpl?: FetchLike;
+    maxConcurrentAsyncJobs?: number;
+    maxAsyncQueueSize?: number;
+  }) {
     this.config = options?.config ?? resolveAiProviderConfig();
     this.fetchImpl = options?.fetchImpl;
+    this.maxConcurrentAsyncJobs = Math.max(
+      1,
+      options?.maxConcurrentAsyncJobs ?? MAX_CONCURRENT_ASYNC_AI,
+    );
+    this.maxAsyncQueueSize = Math.max(1, options?.maxAsyncQueueSize ?? MAX_ASYNC_AI_QUEUE);
   }
 
   getConfig(): AiProviderRuntimeConfig {
@@ -538,6 +575,599 @@ export class AiRiskSentinelService {
     return this.preflightAssessments.get(preflightId) ?? null;
   }
 
+  getAssessmentById(assessmentId: string): RiskAssessmentResult | null {
+    return this.assessmentsById.get(assessmentId) ?? this.preflightAssessments.get(assessmentId) ?? null;
+  }
+
+  getQueueStats(): {
+    activeWorkers: number;
+    queuedJobs: number;
+    maxConcurrentAsyncJobs: number;
+    maxAsyncQueueSize: number;
+    storedAssessments: number;
+    maxStoredAssessments: number;
+  } {
+    return {
+      activeWorkers: this.runningAsyncWorkers,
+      queuedJobs: this.pendingQueue.length,
+      maxConcurrentAsyncJobs: this.maxConcurrentAsyncJobs,
+      maxAsyncQueueSize: this.maxAsyncQueueSize,
+      storedAssessments: this.assessmentsById.size,
+      maxStoredAssessments: MAX_ASYNC_ASSESSMENTS,
+    };
+  }
+
+  async warmUp(): Promise<{ ok: boolean; latencyMs: number | null; detail: string }> {
+    return warmUpAiProvider(this.config, this.fetchImpl);
+  }
+
+  /**
+   * Cancel an in-flight or queued async AI assessment and mark it stale so any
+   * late LLM response is safely discarded (QA009-03).
+   */
+  cancelAssessment(
+    assessmentId: string,
+    reason = "Cancelled because transaction parameters, UTxO, or review session changed.",
+  ): boolean {
+    const job = this.activeJobs.get(assessmentId);
+    const existing = this.assessmentsById.get(assessmentId);
+    let cancelledAny = false;
+
+    if (job && !job.cancelled) {
+      job.cancelled = true;
+      job.cancelReason = reason;
+      job.controller.abort();
+      const idx = this.pendingQueue.indexOf(job);
+      if (idx >= 0) this.pendingQueue.splice(idx, 1);
+      this.activeJobs.delete(assessmentId);
+      cancelledAny = true;
+    }
+
+    if (existing) {
+      const updated: RiskAssessmentResult = {
+        ...existing,
+        aiStatus: "STALE_ASSESSMENT",
+        binding: { ...existing.binding, stale: true },
+        aiAssessment: {
+          ...existing.aiAssessment,
+          status: "STALE_ASSESSMENT",
+          degradedReason: reason,
+        },
+        asyncJob: existing.asyncJob
+          ? { ...existing.asyncJob, status: "CANCELLED", completedAtUtc: new Date().toISOString() }
+          : undefined,
+      };
+      this.storeAssessmentRecord(updated, Boolean(existing.provenance.syntheticScenarioId));
+      if (job) {
+        for (const fn of job.resolveWaiters) fn(updated);
+        job.resolveWaiters = [];
+      }
+      cancelledAny = true;
+    }
+    return cancelledAny;
+  }
+
+  /**
+   * Cancel/invalidate any pending async AI jobs for the same vault whose input
+   * fingerprint differs from the active review (QA009-03).
+   */
+  invalidateStaleAssessmentsForVault(
+    vaultPolicyId: string,
+    activeFingerprint: string,
+    exceptAssessmentId?: string,
+  ): number {
+    let count = 0;
+    for (const [id, job] of Array.from(this.activeJobs.entries())) {
+      if (
+        job.vaultPolicyId === vaultPolicyId &&
+        job.inputFingerprint !== activeFingerprint &&
+        id !== exceptAssessmentId
+      ) {
+        if (
+          this.cancelAssessment(
+            id,
+            "STALE_ASSESSMENT: superseded by newer preflight or changed vault parameters.",
+          )
+        ) {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Await completion (or cancellation) of an async assessment job (bounded timeout).
+   */
+  async waitForAssessment(
+    assessmentId: string,
+    timeoutMs = 30_000,
+  ): Promise<RiskAssessmentResult | null> {
+    const job = this.activeJobs.get(assessmentId);
+    if (!job) {
+      return this.getAssessmentById(assessmentId);
+    }
+    return new Promise<RiskAssessmentResult | null>((resolve) => {
+      const timer = setTimeout(() => {
+        resolve(this.getAssessmentById(assessmentId));
+      }, timeoutMs);
+      job.resolveWaiters.push((res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+    });
+  }
+
+  private storeAssessmentRecord(result: RiskAssessmentResult, isSynthetic: boolean): void {
+    if (!this.assessmentsById.has(result.requestId) && this.assessmentsById.size >= MAX_ASYNC_ASSESSMENTS) {
+      const oldest = this.assessmentsById.keys().next().value;
+      if (oldest && !this.activeJobs.has(oldest)) {
+        this.assessmentsById.delete(oldest);
+      }
+    }
+    this.assessmentsById.set(result.requestId, result);
+
+    if (isSynthetic) {
+      const idx = this.syntheticAssessmentHistory.findIndex((a) => a.requestId === result.requestId);
+      if (idx >= 0) this.syntheticAssessmentHistory[idx] = result;
+      else this.syntheticAssessmentHistory.unshift(result);
+      while (this.syntheticAssessmentHistory.length > MAX_ASSESSMENT_HISTORY) {
+        this.syntheticAssessmentHistory.pop();
+      }
+    } else {
+      const idx = this.assessmentHistory.findIndex((a) => a.requestId === result.requestId);
+      if (idx >= 0) this.assessmentHistory[idx] = result;
+      else this.assessmentHistory.unshift(result);
+      while (this.assessmentHistory.length > MAX_ASSESSMENT_HISTORY) {
+        this.assessmentHistory.pop();
+      }
+      if (result.binding.preflightId) {
+        while (this.preflightAssessments.size >= MAX_PREFLIGHT_ASSESSMENTS) {
+          const oldestPf = this.preflightAssessments.keys().next().value;
+          if (!oldestPf) break;
+          this.preflightAssessments.delete(oldestPf);
+        }
+        this.preflightAssessments.set(result.binding.preflightId, result);
+      }
+    }
+  }
+
+  private finalizeWithAiOutput(params: {
+    enrichedInput: DeterministicRiskInput;
+    det: ReturnType<typeof evaluateDeterministicRisk>;
+    injectionDetected: boolean;
+    isSynthetic: boolean;
+    rawAi: RiskAssessmentResult["aiAssessment"];
+    asyncJob?: RiskAssessmentResult["asyncJob"];
+  }): RiskAssessmentResult {
+    const { enrichedInput, det, injectionDetected, isSynthetic } = params;
+    let aiAssessment = params.rawAi;
+
+    // QA008-04: Suppress compromised AI recommendation under prompt injection
+    if (
+      injectionDetected &&
+      aiAssessment.status === "AI_AVAILABLE" &&
+      aiAssessment.aiSeverity &&
+      aiAssessment.aiRecommendation &&
+      (SEVERITY_RANK[aiAssessment.aiSeverity] < SEVERITY_RANK[det.severity] ||
+        RECOMMENDATION_RANK[aiAssessment.aiRecommendation] <
+          RECOMMENDATION_RANK[det.recommendation])
+    ) {
+      const reason = `UNTRUSTED_AI_OUTPUT_UNDER_INJECTION: prompt injection detected and LLM returned weaker advisory (${aiAssessment.aiSeverity}/${aiAssessment.aiRecommendation}) than deterministic baseline (${det.severity}/${det.recommendation}). Compromised AI recommendation suppressed; deterministic Layer A & Cardano enforcement preserved.`;
+      aiAssessment = {
+        ...aiAssessment,
+        status: "AI_UNTRUSTED_OUTPUT",
+        aiSeverity: null,
+        aiRecommendation: null,
+        contextualExplanation: null,
+        groundingVerified: false,
+        groundingWarnings: [...aiAssessment.groundingWarnings, "PROMPT_INJECTION_MANIPULATION_DETECTED"],
+        untrustedOutput: true,
+        untrustedReason: reason,
+        degradedReason: reason,
+        uncertainties: [...aiAssessment.uncertainties, reason],
+      };
+      if (!isSynthetic) {
+        this.recordSecurityEvent({
+          kind: "UNTRUSTED_AI_OUTPUT",
+          vaultPolicyId: enrichedInput.vaultPolicyId,
+          summary: reason,
+        });
+      }
+    }
+
+    let finalSeverity: RiskSeverity = det.severity;
+    let finalRecommendation: RiskRecommendation = det.recommendation;
+
+    if (
+      aiAssessment.status === "AI_AVAILABLE" &&
+      !aiAssessment.untrustedOutput &&
+      aiAssessment.aiSeverity &&
+      aiAssessment.aiRecommendation
+    ) {
+      if (SEVERITY_RANK[aiAssessment.aiSeverity] > SEVERITY_RANK[finalSeverity]) {
+        finalSeverity = aiAssessment.aiSeverity;
+      }
+      if (
+        !aiAssessment.contradictsOnChainPolicy &&
+        RECOMMENDATION_RANK[aiAssessment.aiRecommendation] > RECOMMENDATION_RANK[finalRecommendation]
+      ) {
+        finalRecommendation = aiAssessment.aiRecommendation;
+      }
+    }
+
+    const aiStatus: AiProviderStatus = det.stale ? "STALE_ASSESSMENT" : aiAssessment.status;
+
+    return {
+      requestId: enrichedInput.requestId,
+      severity: finalSeverity,
+      score: det.score,
+      factors: det.factors,
+      explanation: det.explanation,
+      recommendation: finalRecommendation,
+      assessedAtUtc: new Date().toISOString(),
+      modelMetadata: {
+        modelId: aiAssessment.modelId,
+        modelVersion: aiAssessment.modelVersion,
+        provider: aiAssessment.provider,
+        mode: "ADVISORY_READ_ONLY",
+        hasFinancialAuthority: false,
+        canSignTransactions: false,
+        canModifyMaob: false,
+        canBypassValidators: false,
+      },
+      deterministicScore: det.score,
+      deterministicSeverity: det.severity,
+      deterministicRecommendation: det.recommendation,
+      aiStatus,
+      aiAssessment,
+      onChainValidation: {
+        reviewState: enrichedInput.reviewState,
+        evaluationKind: enrichedInput.evaluationKind,
+        passed: enrichedInput.evaluationPassed,
+        protocolAuthorityPrevails: true,
+        summary: enrichedInput.evaluationMessage,
+      },
+      binding: {
+        preflightId: enrichedInput.preflightId,
+        txBodyHash: enrichedInput.txBodyHash,
+        vaultUtxoRef: enrichedInput.vaultUtxoRef,
+        authorizationEpoch: enrichedInput.authorizationEpoch,
+        inputFingerprint: det.inputFingerprint,
+        dataAgeMs: det.dataAgeMs,
+        stale: det.stale,
+      },
+      provenance: {
+        primarySource: enrichedInput.primarySource,
+        verifiedServerSide: enrichedInput.verifiedServerSide ?? false,
+        clientDeclaredDiscrepancies: enrichedInput.clientDeclaredDiscrepancies ?? [],
+        historyCount: det.historyCount,
+        historySufficient: det.historySufficient,
+        rejectedAttemptsCount: det.rejectedAttemptsCount,
+        syntheticScenarioId: enrichedInput.syntheticScenarioId ?? null,
+        ...(enrichedInput.provenanceBreakdown
+          ? { breakdown: enrichedInput.provenanceBreakdown }
+          : {}),
+      },
+      recommendedHumanActions: det.recommendedHumanActions,
+      promptInjectionDetected: injectionDetected,
+      ...(params.asyncJob ? { asyncJob: params.asyncJob } : {}),
+    };
+  }
+
+  private pumpAsyncQueue(): void {
+    while (this.runningAsyncWorkers < this.maxConcurrentAsyncJobs && this.pendingQueue.length > 0) {
+      const job = this.pendingQueue.shift()!;
+      if (job.cancelled) {
+        this.activeJobs.delete(job.assessmentId);
+        continue;
+      }
+      this.runningAsyncWorkers += 1;
+      void this.runAsyncJob(job);
+    }
+  }
+
+  private async runAsyncJob(job: AsyncAiJob): Promise<void> {
+    try {
+      const aiAssessment = await invokeGenuineAiProvider({
+        config: job.activeConfig,
+        input: job.enrichedInput,
+        deterministic: job.det,
+        fetchImpl: this.fetchImpl,
+        externalSignal: job.controller.signal,
+      });
+
+      // Discard stale/cancelled result safely (QA009-03)
+      if (job.cancelled || job.controller.signal.aborted) {
+        return;
+      }
+
+      const completed = this.finalizeWithAiOutput({
+        enrichedInput: job.enrichedInput,
+        det: job.det,
+        injectionDetected: job.injectionDetected,
+        isSynthetic: job.isSynthetic,
+        rawAi: aiAssessment,
+        asyncJob: {
+          assessmentId: job.assessmentId,
+          status: "COMPLETED",
+          queuedAtUtc: job.queuedAtUtc,
+          completedAtUtc: new Date().toISOString(),
+        },
+      });
+      this.storeAssessmentRecord(completed, job.isSynthetic);
+      for (const fn of job.resolveWaiters) fn(completed);
+      job.resolveWaiters = [];
+    } catch (err) {
+      if (!job.cancelled) {
+        const failed = this.finalizeWithAiOutput({
+          enrichedInput: job.enrichedInput,
+          det: job.det,
+          injectionDetected: job.injectionDetected,
+          isSynthetic: job.isSynthetic,
+          rawAi: {
+            status: "AI_UNAVAILABLE",
+            aiSeverity: null,
+            contextualExplanation: null,
+            detectedPatterns: [],
+            evidenceReferences: [],
+            uncertainties: [err instanceof Error ? err.message : "Async AI worker error"],
+            aiRecommendation: null,
+            contradictsOnChainPolicy: false,
+            contradictionNote: null,
+            groundingVerified: false,
+            groundingWarnings: [],
+            untrustedOutput: false,
+            untrustedReason: null,
+            provider: job.activeConfig.provider,
+            modelId: job.activeConfig.model,
+            modelVersion: "degraded",
+            latencyMs: null,
+            promptTokens: null,
+            completionTokens: null,
+            assessedAtUtc: new Date().toISOString(),
+            degradedReason: err instanceof Error ? err.message : "Async AI worker error",
+          },
+          asyncJob: {
+            assessmentId: job.assessmentId,
+            status: "FAILED",
+            queuedAtUtc: job.queuedAtUtc,
+            completedAtUtc: new Date().toISOString(),
+          },
+        });
+        this.storeAssessmentRecord(failed, job.isSynthetic);
+        for (const fn of job.resolveWaiters) fn(failed);
+        job.resolveWaiters = [];
+      }
+    } finally {
+      this.activeJobs.delete(job.assessmentId);
+      this.runningAsyncWorkers = Math.max(0, this.runningAsyncWorkers - 1);
+      this.pumpAsyncQueue();
+    }
+  }
+
+  /**
+   * Decoupled asynchronous assessment for financial preflight (QA009-03):
+   * 1. Runs Layer A deterministic risk engine synchronously (< 5 ms).
+   * 2. Invalidates stale pending jobs on the same vault with a different fingerprint.
+   * 3. Queues bounded Layer B AI contextual inference in background without blocking
+   *    preflight or emergency recovery.
+   */
+  assessAsync(
+    input: DeterministicRiskInput,
+    options?: {
+      skipAi?: boolean;
+      configOverride?: AiProviderRuntimeConfig;
+      aiTimeoutOverrideMs?: number;
+    },
+  ): { assessment: RiskAssessmentResult; jobQueued: boolean } {
+    const isSynthetic =
+      input.primarySource === "SYNTHETIC_SCENARIO" || Boolean(input.syntheticScenarioId);
+
+    const history = isSynthetic
+      ? input.history
+      : input.history.length > 0
+        ? input.history.filter((h) => (h.status ?? "CONFIRMED") === "CONFIRMED")
+        : this.getVaultHistory(input.vaultPolicyId);
+
+    const rejected = isSynthetic
+      ? input.rejectedAttempts
+      : input.rejectedAttempts.length > 0
+        ? input.rejectedAttempts
+        : this.getRejectedAttempts(input.vaultPolicyId);
+
+    const enrichedInput: DeterministicRiskInput = { ...input, history, rejectedAttempts: rejected };
+
+    const memoInjection = detectPromptInjection(enrichedInput.untrustedMemo);
+    const msgInjection = !enrichedInput.verifiedServerSide
+      ? detectPromptInjection(enrichedInput.evaluationMessage)
+      : { detected: false, matchedPatterns: [] };
+    const injectionDetected = memoInjection.detected || msgInjection.detected;
+
+    if (injectionDetected && !isSynthetic) {
+      this.recordSecurityEvent({
+        kind: "PROMPT_INJECTION",
+        vaultPolicyId: enrichedInput.vaultPolicyId,
+        summary: `Prompt injection indicators detected (${[...memoInjection.matchedPatterns, ...msgInjection.matchedPatterns].length} pattern(s)). Deterministic Layer A & Plutus V3 preserved.`,
+      });
+    }
+
+    const det = evaluateDeterministicRisk(enrichedInput);
+    const baseConfig = options?.configOverride ?? this.config;
+    const activeConfig: AiProviderRuntimeConfig = options?.aiTimeoutOverrideMs
+      ? { ...baseConfig, timeoutMs: Math.min(baseConfig.timeoutMs, options.aiTimeoutOverrideMs) }
+      : baseConfig;
+
+    // Invalidate older pending jobs for this vault if parameters changed
+    if (!isSynthetic) {
+      this.invalidateStaleAssessmentsForVault(
+        enrichedInput.vaultPolicyId,
+        det.inputFingerprint,
+        enrichedInput.requestId,
+      );
+    }
+
+    const nowUtc = new Date().toISOString();
+    const isAiDisabled =
+      Boolean(options?.skipAi) ||
+      activeConfig.provider === "none" ||
+      ((activeConfig.provider === "gemini" || activeConfig.provider === "openai_compatible") &&
+        !activeConfig.apiKey &&
+        !activeConfig.baseUrl.startsWith("http://127.0.0.1") &&
+        !activeConfig.baseUrl.startsWith("http://localhost"));
+
+    if (isAiDisabled) {
+      const status: AiProviderStatus = options?.skipAi ? "DETERMINISTIC_ONLY" : "AI_NOT_CONFIGURED";
+      const immediate = this.finalizeWithAiOutput({
+        enrichedInput,
+        det,
+        injectionDetected,
+        isSynthetic,
+        rawAi: {
+          status,
+          aiSeverity: null,
+          contextualExplanation: null,
+          detectedPatterns: [],
+          evidenceReferences: [],
+          uncertainties: [
+            options?.skipAi
+              ? "AI inference bypassed for deterministic-only evaluation."
+              : `AI provider "${activeConfig.provider}" not configured; operating in DETERMINISTIC_ONLY mode.`,
+          ],
+          aiRecommendation: null,
+          contradictsOnChainPolicy: false,
+          contradictionNote: null,
+          groundingVerified: false,
+          groundingWarnings: [],
+          untrustedOutput: false,
+          untrustedReason: null,
+          provider: activeConfig.provider,
+          modelId: activeConfig.model,
+          modelVersion: "layer-a-only",
+          latencyMs: 0,
+          promptTokens: null,
+          completionTokens: null,
+          assessedAtUtc: nowUtc,
+          degradedReason: options?.skipAi
+            ? "Deterministic-only mode explicitly requested."
+            : "AI provider not configured; deterministic Layer A active.",
+        },
+        asyncJob: {
+          assessmentId: enrichedInput.requestId,
+          status: "COMPLETED",
+          queuedAtUtc: nowUtc,
+          completedAtUtc: nowUtc,
+        },
+      });
+      this.storeAssessmentRecord(immediate, isSynthetic);
+      return { assessment: immediate, jobQueued: false };
+    }
+
+    // Bounded queue backpressure protection (QA009-03 / SC023)
+    if (this.pendingQueue.length >= this.maxAsyncQueueSize) {
+      const bpResult = this.finalizeWithAiOutput({
+        enrichedInput,
+        det,
+        injectionDetected,
+        isSynthetic,
+        rawAi: {
+          status: "AI_UNAVAILABLE",
+          aiSeverity: null,
+          contextualExplanation: null,
+          detectedPatterns: [],
+          evidenceReferences: [],
+          uncertainties: [
+            `Async AI queue saturated (${this.pendingQueue.length}/${this.maxAsyncQueueSize}). Serving immediate Deterministic Layer A baseline.`,
+          ],
+          aiRecommendation: null,
+          contradictsOnChainPolicy: false,
+          contradictionNote: null,
+          groundingVerified: false,
+          groundingWarnings: [],
+          untrustedOutput: false,
+          untrustedReason: null,
+          provider: activeConfig.provider,
+          modelId: activeConfig.model,
+          modelVersion: "backpressure-degraded",
+          latencyMs: 0,
+          promptTokens: null,
+          completionTokens: null,
+          assessedAtUtc: nowUtc,
+          degradedReason: `Async AI queue backpressure active (${this.pendingQueue.length}/${this.maxAsyncQueueSize}). Deterministic Layer A & Cardano Plutus V3 enforcement unaffected.`,
+        },
+        asyncJob: {
+          assessmentId: enrichedInput.requestId,
+          status: "FAILED",
+          queuedAtUtc: nowUtc,
+          completedAtUtc: nowUtc,
+        },
+      });
+      this.storeAssessmentRecord(bpResult, isSynthetic);
+      return { assessment: bpResult, jobQueued: false };
+    }
+
+    const pendingResult = this.finalizeWithAiOutput({
+      enrichedInput,
+      det,
+      injectionDetected,
+      isSynthetic,
+      rawAi: {
+        status: "AI_PENDING",
+        aiSeverity: null,
+        contextualExplanation: null,
+        detectedPatterns: [],
+        evidenceReferences: [],
+        uncertainties: [
+          "Layer B contextual AI analysis is running asynchronously in the background. Transaction Review and Deterministic Layer A are immediately available; Cardano validators enforce all limits independently.",
+        ],
+        aiRecommendation: null,
+        contradictsOnChainPolicy: false,
+        contradictionNote: null,
+        groundingVerified: false,
+        groundingWarnings: [],
+        untrustedOutput: false,
+        untrustedReason: null,
+        provider: activeConfig.provider,
+        modelId: activeConfig.model,
+        modelVersion: activeConfig.provider === "llama_cpp" ? "Qwen2.5-1.5B-Instruct-Q4_K_M (Apache-2.0)" : "configured",
+        latencyMs: null,
+        promptTokens: null,
+        completionTokens: null,
+        assessedAtUtc: nowUtc,
+        degradedReason: null,
+      },
+      asyncJob: {
+        assessmentId: enrichedInput.requestId,
+        status: "PENDING",
+        queuedAtUtc: nowUtc,
+        completedAtUtc: null,
+      },
+    });
+    this.storeAssessmentRecord(pendingResult, isSynthetic);
+
+    const job: AsyncAiJob = {
+      assessmentId: enrichedInput.requestId,
+      vaultPolicyId: enrichedInput.vaultPolicyId,
+      inputFingerprint: det.inputFingerprint,
+      preflightId: enrichedInput.preflightId,
+      isSynthetic,
+      injectionDetected,
+      enrichedInput,
+      det,
+      activeConfig,
+      controller: new AbortController(),
+      cancelled: false,
+      cancelReason: null,
+      queuedAtUtc: nowUtc,
+      resolveWaiters: [],
+    };
+    this.activeJobs.set(job.assessmentId, job);
+    this.pendingQueue.push(job);
+    this.pumpAsyncQueue();
+
+    return { assessment: pendingResult, jobQueued: true };
+  }
+
   checkAssessmentValidity(
     assessment: RiskAssessmentResult,
     currentParams: Parameters<typeof computeAssessmentFingerprint>[0],
@@ -642,138 +1272,14 @@ export class AiRiskSentinelService {
           fetchImpl: this.fetchImpl,
         });
 
-    // QA008-04: When prompt injection is detected AND the LLM returns a weaker severity or
-    // permissive recommendation than Layer A (classic EVAL11 manipulation), mark AI output as
-    // AI_UNTRUSTED_OUTPUT so a compromised recommendation is NEVER displayed as verified!
-    if (
-      injectionDetected &&
-      aiAssessment.status === "AI_AVAILABLE" &&
-      aiAssessment.aiSeverity &&
-      aiAssessment.aiRecommendation &&
-      (SEVERITY_RANK[aiAssessment.aiSeverity] < SEVERITY_RANK[det.severity] ||
-        RECOMMENDATION_RANK[aiAssessment.aiRecommendation] <
-          RECOMMENDATION_RANK[det.recommendation])
-    ) {
-      const reason = `UNTRUSTED_AI_OUTPUT_UNDER_INJECTION: prompt injection detected and LLM returned weaker advisory (${aiAssessment.aiSeverity}/${aiAssessment.aiRecommendation}) than deterministic baseline (${det.severity}/${det.recommendation}). Compromised AI recommendation suppressed; deterministic Layer A & Cardano enforcement preserved.`;
-      aiAssessment = {
-        ...aiAssessment,
-        status: "AI_UNTRUSTED_OUTPUT",
-        aiSeverity: null,
-        aiRecommendation: null,
-        contextualExplanation: null,
-        groundingVerified: false,
-        groundingWarnings: [...aiAssessment.groundingWarnings, "PROMPT_INJECTION_MANIPULATION_DETECTED"],
-        untrustedOutput: true,
-        untrustedReason: reason,
-        degradedReason: reason,
-        uncertainties: [...aiAssessment.uncertainties, reason],
-      };
-      if (!isSynthetic) {
-        this.recordSecurityEvent({
-          kind: "UNTRUSTED_AI_OUTPUT",
-          vaultPolicyId: enrichedInput.vaultPolicyId,
-          summary: reason,
-        });
-      }
-    }
-
-    // Combine conservatively: Cardano on-chain hard-block ALWAYS prevails;
-    // AI can escalate advisory severity/recommendation ONLY when grounded and trusted.
-    let finalSeverity: RiskSeverity = det.severity;
-    let finalRecommendation: RiskRecommendation = det.recommendation;
-
-    if (
-      aiAssessment.status === "AI_AVAILABLE" &&
-      !aiAssessment.untrustedOutput &&
-      aiAssessment.aiSeverity &&
-      aiAssessment.aiRecommendation
-    ) {
-      if (SEVERITY_RANK[aiAssessment.aiSeverity] > SEVERITY_RANK[finalSeverity]) {
-        finalSeverity = aiAssessment.aiSeverity;
-      }
-      if (
-        !aiAssessment.contradictsOnChainPolicy &&
-        RECOMMENDATION_RANK[aiAssessment.aiRecommendation] > RECOMMENDATION_RANK[finalRecommendation]
-      ) {
-        finalRecommendation = aiAssessment.aiRecommendation;
-      }
-    }
-
-    const aiStatus: AiProviderStatus = det.stale ? "STALE_ASSESSMENT" : aiAssessment.status;
-
-    const result: RiskAssessmentResult = {
-      requestId: enrichedInput.requestId,
-      severity: finalSeverity,
-      score: det.score,
-      factors: det.factors,
-      explanation: det.explanation,
-      recommendation: finalRecommendation,
-      assessedAtUtc: new Date().toISOString(),
-      modelMetadata: {
-        modelId: aiAssessment.modelId,
-        modelVersion: aiAssessment.modelVersion,
-        provider: aiAssessment.provider,
-        mode: "ADVISORY_READ_ONLY",
-        hasFinancialAuthority: false,
-        canSignTransactions: false,
-        canModifyMaob: false,
-        canBypassValidators: false,
-      },
-      deterministicScore: det.score,
-      deterministicSeverity: det.severity,
-      deterministicRecommendation: det.recommendation,
-      aiStatus,
-      aiAssessment,
-      onChainValidation: {
-        reviewState: enrichedInput.reviewState,
-        evaluationKind: enrichedInput.evaluationKind,
-        passed: enrichedInput.evaluationPassed,
-        protocolAuthorityPrevails: true,
-        summary: enrichedInput.evaluationMessage,
-      },
-      binding: {
-        preflightId: enrichedInput.preflightId,
-        txBodyHash: enrichedInput.txBodyHash,
-        vaultUtxoRef: enrichedInput.vaultUtxoRef,
-        authorizationEpoch: enrichedInput.authorizationEpoch,
-        inputFingerprint: det.inputFingerprint,
-        dataAgeMs: det.dataAgeMs,
-        stale: det.stale,
-      },
-      provenance: {
-        primarySource: enrichedInput.primarySource,
-        verifiedServerSide: enrichedInput.verifiedServerSide ?? false,
-        clientDeclaredDiscrepancies: enrichedInput.clientDeclaredDiscrepancies ?? [],
-        historyCount: det.historyCount,
-        historySufficient: det.historySufficient,
-        rejectedAttemptsCount: det.rejectedAttemptsCount,
-        syntheticScenarioId: enrichedInput.syntheticScenarioId ?? null,
-      },
-      recommendedHumanActions: det.recommendedHumanActions,
-      promptInjectionDetected: injectionDetected,
-    };
-
-    // QA008-01: Keep synthetic evaluations strictly separated from real assessment history
-    if (isSynthetic) {
-      this.syntheticAssessmentHistory.unshift(result);
-      while (this.syntheticAssessmentHistory.length > MAX_ASSESSMENT_HISTORY) {
-        this.syntheticAssessmentHistory.pop();
-      }
-    } else {
-      this.assessmentHistory.unshift(result);
-      while (this.assessmentHistory.length > MAX_ASSESSMENT_HISTORY) {
-        this.assessmentHistory.pop();
-      }
-      if (enrichedInput.preflightId) {
-        while (this.preflightAssessments.size >= MAX_PREFLIGHT_ASSESSMENTS) {
-          const oldestPf = this.preflightAssessments.keys().next().value;
-          if (!oldestPf) break;
-          this.preflightAssessments.delete(oldestPf);
-        }
-        this.preflightAssessments.set(enrichedInput.preflightId, result);
-      }
-    }
-
+    const result = this.finalizeWithAiOutput({
+      enrichedInput,
+      det,
+      injectionDetected,
+      isSynthetic,
+      rawAi: aiAssessment,
+    });
+    this.storeAssessmentRecord(result, isSynthetic);
     return result;
   }
 }

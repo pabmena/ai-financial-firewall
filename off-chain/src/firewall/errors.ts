@@ -1,7 +1,9 @@
 export type RejectionCategory =
-  | "VALIDATOR_PHASE2"
-  | "LEDGER_PHASE1"
+  | "BFF_POLICY_REJECTION"
   | "OFFCHAIN_VALIDATION"
+  | "SDK_REJECTION"
+  | "LEDGER_PHASE1"
+  | "VALIDATOR_PHASE2"
   | "INSUFFICIENT_FUNDS"
   | "PROVIDER_ERROR"
   | "NETWORK_TIMEOUT"
@@ -72,7 +74,19 @@ export function classifyError(err: unknown): ClassifiedError {
     return { category: "LEDGER_PHASE1", sanitizedMessage };
   }
 
-  // 3. Explicit off-chain validation / network gate rejections
+  // 3. Explicit BFF policy rejections (never reached ledger or evaluator)
+  if (
+    msg.includes("server policy violation") ||
+    msg.includes("public_instance_protected") ||
+    msg.includes("public_settings_protected") ||
+    msg.includes("preflight_store_saturated") ||
+    msg.includes("utxo_input_contention") ||
+    msg.includes("collateral_contention")
+  ) {
+    return { category: "BFF_POLICY_REJECTION", sanitizedMessage };
+  }
+
+  // 4. Explicit off-chain validation / network gate rejections
   if (
     msg.includes("network gate") ||
     msg.includes("mainnet is strictly prohibited") ||
@@ -84,6 +98,18 @@ export function classifyError(err: unknown): ClassifiedError {
     msg.includes("ambiguous provider")
   ) {
     return { category: "OFFCHAIN_VALIDATION", sanitizedMessage };
+  }
+
+  // 5. Off-chain SDK / transaction builder rejections (before ledger submission)
+  if (
+    msg.includes("mesh") ||
+    msg.includes("txbuilder") ||
+    msg.includes("coin selection") ||
+    msg.includes("change address") ||
+    msg.includes("failed to build") ||
+    msg.includes("serialization")
+  ) {
+    return { category: "SDK_REJECTION", sanitizedMessage };
   }
 
   // 4. Insufficient wallet / UTxO funds

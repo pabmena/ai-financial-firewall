@@ -1,6 +1,7 @@
 import type {
   AuthorityRole,
   DataProvenance,
+  EvidenceProvenanceBreakdown,
   HistoricalEventStatus,
   ReviewState,
   RiskFactor,
@@ -69,6 +70,7 @@ export interface DeterministicRiskInput {
   untrustedMemo?: string | null;
   verifiedServerSide?: boolean;
   clientDeclaredDiscrepancies?: string[];
+  provenanceBreakdown?: EvidenceProvenanceBreakdown;
 }
 
 export interface DeterministicRiskOutput {

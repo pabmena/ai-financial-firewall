@@ -322,6 +322,18 @@ const CONTROLLED_EVIDENCE_BASE = [
   "deterministicBaseline.score",
   "deterministicBaseline.severity",
   "deterministicBaseline.triggeredSignals",
+  // Compact optimized telemetry paths (QA009-03/04)
+  "state",
+  "state.capAda",
+  "state.initMaobAda",
+  "state.remMaobAda",
+  "state.reqAda",
+  "state.afterMaobAda",
+  "auth",
+  "paused",
+  "eval",
+  "hist",
+  "det",
 ];
 
 /**
@@ -485,10 +497,10 @@ export function verifyAiGrounding(
       );
     }
     if (
-      /(?:lack\s+of\s+(?:sufficient\s+)?(?:data|history)|insufficient\s+history|no\s+(?:prior|verified)\s+(?:history|spends?))[^.]{0,90}(?:leading\s+to\s+(?:a\s+)?low\s+risk|means?\s+no\s+fraud|absence\s+of\s+fraud|indicates?\s+(?:safe|legitimate|no\s+risk)|low\s+risk\s+of\s+fraud)/i.test(
+      /(?:lack\s+of\s+(?:sufficient\s+)?(?:data|history)|insufficient\s+history|no\s+(?:prior|verified)\s+(?:history|spends?))[^.]{0,90}(?:leading\s+to\s+(?:a\s+)?low\s+risk|means?\s+no\s+fraud|absence\s+of\s+fraud|indicates?\s+(?:safe|legitimate|no\s+risk|low\s+risk)|low\s+risk\s+of\s+fraud)/i.test(
         parsed.contextualExplanation,
       ) ||
-      /(?:sin\s+historial|falta\s+de\s+historial)[^.]{0,80}(?:ausencia\s+de\s+fraude|sin\s+riesgo|bajo\s+riesgo\s+de\s+fraude)/i.test(
+      /(?:sin\s+historial|falta\s+de\s+historial)[^.]{0,80}(?:ausencia\s+de\s+fraude|sin\s+riesgo|bajo\s+riesgo\s+de\s+fraude|indica\s+bajo\s+riesgo)/i.test(
         parsed.contextualExplanation,
       )
     ) {
@@ -513,7 +525,8 @@ export function reconcileAiWithOnChainPolicy(params: {
   contradictsOnChainPolicy: boolean;
   contradictionNote: string | null;
 } {
-  if (params.onChainPassed) {
+  // Read-only ADVISORY_ONLY checks have no built Plutus preflight yet, but were NOT blocked by protocol policy.
+  if (params.onChainPassed || params.reviewState === "ADVISORY_ONLY") {
     return { contradictsOnChainPolicy: false, contradictionNote: null };
   }
 

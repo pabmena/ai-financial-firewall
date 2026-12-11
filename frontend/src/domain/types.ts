@@ -16,6 +16,7 @@ export type AuthorityRole =
 
 export type ReviewState =
   | "READY_FOR_SIGNATURE"
+  | "ADVISORY_ONLY"
   | "BLOCKED_BY_POLICY"
   | "INVALID_AUTHORITY"
   | "INSUFFICIENT_BUDGET"
@@ -347,6 +348,7 @@ export type DataProvenance =
 
 export type AiProviderStatus =
   | "AI_AVAILABLE"
+  | "AI_PENDING"
   | "AI_NOT_CONFIGURED"
   | "AI_TIMEOUT"
   | "AI_UNAVAILABLE"
@@ -457,6 +459,67 @@ export interface AiContextualAssessment {
   degradedReason: string | null;
 }
 
+export interface EvidenceProvenanceBreakdown {
+  verifiedOnChainFinancialState: {
+    verified: boolean;
+    source: DataProvenance;
+    vaultPolicyId: string;
+    vaultAddress: string | null;
+    settingsPolicyId: string | null;
+    settingsAddress: string | null;
+    utxoRef: string | null;
+    capitalLovelace: string;
+    remainingMaobLovelace: string;
+    authorizationEpoch: string;
+    settingsPaused: boolean | null;
+  };
+  clientDeclaredTransactionIntent: {
+    source: DataProvenance;
+    operation: string;
+    requestedAmountLovelace: string;
+    recipientAddress: string | null;
+    declaredInitiatorKeyHash: string | null;
+    declaredAuthority: AuthorityRole;
+    cryptographicControlVerified: false;
+  };
+  verifiedTransactionPreflight: {
+    verified: boolean;
+    preflightId: string | null;
+    sessionStatus: string | null;
+    txBodyHash: string | null;
+    requiredSigners: string[];
+    evaluationKind: "PLUTUS_V3_REAL" | "OFFCHAIN_PREFLIGHT" | "NONE";
+    evaluationPassed: boolean;
+  };
+  verifiedWitnessAuthorization: {
+    verified: boolean;
+    verifiedSignerKeyHashes: string[];
+    note: string;
+  };
+  ledgerConfirmedTransaction: {
+    confirmed: boolean;
+    txHash: string | null;
+    blockHash: string | null;
+    slot: number | null;
+  };
+  fieldProvenance: {
+    vaultPolicyId: DataProvenance;
+    vaultAddress: DataProvenance;
+    settingsState: DataProvenance;
+    capitalLovelace: DataProvenance;
+    remainingMaobLovelace: DataProvenance;
+    authorizationEpoch: DataProvenance;
+    requestedAmountLovelace: DataProvenance;
+    recipientAddress: DataProvenance;
+    authorityRole: DataProvenance;
+    requiredSigners: DataProvenance;
+    vaultUtxoRef: DataProvenance;
+    txBodyHash: DataProvenance;
+    preflightId: DataProvenance;
+    evaluationStatus: DataProvenance;
+  };
+}
+
 export interface RiskAssessmentResult {
   requestId: string;
   severity: RiskSeverity;
@@ -495,9 +558,16 @@ export interface RiskAssessmentResult {
     historySufficient: boolean;
     rejectedAttemptsCount: number;
     syntheticScenarioId: string | null;
+    breakdown?: EvidenceProvenanceBreakdown;
   };
   recommendedHumanActions: string[];
   promptInjectionDetected?: boolean;
+  asyncJob?: {
+    assessmentId: string;
+    status: "PENDING" | "COMPLETED" | "CANCELLED" | "FAILED";
+    queuedAtUtc: string;
+    completedAtUtc?: string | null;
+  };
 }
 
 export interface SentinelHealthStatus {

@@ -165,6 +165,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         staleUtxoDetected: wallet.staleUtxoRefs.length > 0,
         networkMismatchDetected: Boolean(wallet.mainnetBlocked || wallet.networkMismatchReason),
         providerInconsistent: !demo.manifestVerification.ok,
+        asyncAi: true,
       });
       review.riskAssessment = assessment;
     } catch {
@@ -227,8 +228,8 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
           review.evaluation = {
             kind: "OFFCHAIN_PREFLIGHT",
             passed: false,
-            category: "VALIDATOR_PHASE2",
-            message: "Protocol is paused — Plutus V3 Spend validator rejects all ordinary debits.",
+            category: "OFFCHAIN_VALIDATION",
+            message: "Protocol is paused — blocked preventively in UI/preflight (Plutus V3 Spend validator also enforces INV09).",
           };
           await attachAdvisoryRisk(review);
           onOpenReview(review);
@@ -244,8 +245,8 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
           review.evaluation = {
             kind: "OFFCHAIN_PREFLIGHT",
             passed: false,
-            category: "VALIDATOR_PHASE2",
-            message: "INV02/INV03 boundary violated: ordinary debit exceeds remaining MAOB.",
+            category: "OFFCHAIN_VALIDATION",
+            message: "INV02/INV03 boundary check: ordinary debit exceeds remaining MAOB (blocked preventively before Plutus evaluator).",
           };
           await attachAdvisoryRisk(review);
           onOpenReview(review);
@@ -259,8 +260,8 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
           review.evaluation = {
             kind: "OFFCHAIN_PREFLIGHT",
             passed: false,
-            category: "VALIDATOR_PHASE2",
-            message: "Operator signature required by financial_firewall.ak spend validator.",
+            category: "OFFCHAIN_VALIDATION",
+            message: "Operator signature required by financial_firewall.ak spend validator (blocked preventively in preflight).",
           };
           await attachAdvisoryRisk(review);
           onOpenReview(review);

@@ -13,6 +13,7 @@ interface TransactionReviewModalProps {
 
 const STATE_LABELS: Record<TransactionReviewPayload["reviewState"], { text: string; cls: string }> = {
   READY_FOR_SIGNATURE: { text: "READY FOR SIGNATURE", cls: "badge-safe" },
+  ADVISORY_ONLY: { text: "ADVISORY ONLY (NO PREFLIGHT)", cls: "badge-info" },
   BLOCKED_BY_POLICY: { text: "BLOCKED BY POLICY", cls: "badge-danger" },
   INVALID_AUTHORITY: { text: "INVALID AUTHORITY", cls: "badge-danger" },
   INSUFFICIENT_BUDGET: { text: "INSUFFICIENT BUDGET", cls: "badge-danger" },
@@ -151,7 +152,11 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
                 </span>
                 <span
                   className={`badge ${
-                    risk.aiStatus === "AI_AVAILABLE" ? "badge-info" : "badge-warn"
+                    risk.aiStatus === "AI_AVAILABLE"
+                      ? "badge-info"
+                      : risk.aiStatus === "AI_PENDING"
+                        ? "badge-neutral"
+                        : "badge-warn"
                   }`}
                   data-testid="tx-risk-ai-status"
                 >
@@ -183,7 +188,38 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
                 <strong>Layer A — Deterministic Baseline:</strong> {risk.explanation}
               </div>
 
-              {risk.aiAssessment.status === "AI_AVAILABLE" && risk.aiAssessment.contextualExplanation ? (
+              {risk.aiStatus === "AI_PENDING" ? (
+                <div
+                  style={{
+                    padding: 10,
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-input)",
+                    border: "1px dashed var(--accent-blue)",
+                  }}
+                  data-testid="tx-risk-ai-pending"
+                >
+                  <strong>
+                    Layer B — Contextual AI Analysis Pending ({risk.aiAssessment.modelId})...
+                  </strong>{" "}
+                  Running asynchronously without blocking financial preflight or signature consent.
+                  {review.operation === "recover"
+                    ? " Emergency Recovery operates independently of AI availability."
+                    : " Results will attach automatically once ready if transaction parameters remain unchanged."}
+                </div>
+              ) : risk.aiStatus === "STALE_ASSESSMENT" ? (
+                <div
+                  className="banner banner-warn"
+                  style={{ marginBottom: 0, padding: "8px 10px" }}
+                  data-testid="tx-risk-stale-banner"
+                >
+                  <div>
+                    <strong>Assessment Invalidated (STALE_ASSESSMENT):</strong>{" "}
+                    {risk.aiAssessment.degradedReason ??
+                      "Transaction parameters, vault UTxO, epoch, or Settings state changed after evaluation. Obsolete AI output was discarded."}
+                  </div>
+                </div>
+              ) : risk.aiAssessment.status === "AI_AVAILABLE" &&
+                risk.aiAssessment.contextualExplanation ? (
                 <div
                   style={{
                     padding: 10,

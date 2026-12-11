@@ -116,8 +116,10 @@ export interface PreflightRequest {
 export interface PreflightApiResponse {
   ok: boolean;
   preflightId?: string;
+  assessmentId?: string;
   reviewState: string;
   category?: string;
+  rejectionLayer?: string;
   code?: string;
   error?: string;
   txHash?: string;
@@ -226,6 +228,27 @@ export async function queryTxStatus(txHash: string): Promise<{
   return fetchJsonWithTimeout(`/api/tx/status/${encodeURIComponent(txHash)}`);
 }
 
+export async function reconcileTxSession(params: {
+  preflightId?: string;
+  txHash?: string;
+}): Promise<{
+  ok: boolean;
+  reconciliation: {
+    preflightId: string | null;
+    txHash: string | null;
+    previousStatus: string | null;
+    newStatus: string | null;
+    outcome: string;
+    locksReleased: boolean;
+    reason: string;
+  };
+}> {
+  return fetchJsonWithTimeout("/api/tx/reconcile", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // RUN008 — AI Risk Sentinel API (Strictly Read-Only, Advisory, Server-Side)
 // ---------------------------------------------------------------------------
@@ -277,6 +300,7 @@ export async function requestSentinelAssess(payload: {
   providerInconsistent?: boolean;
   untrustedMemo?: string;
   skipAi?: boolean;
+  asyncAi?: boolean;
   verifyOnChain?: boolean;
 }): Promise<{ ok: boolean; assessment: RiskAssessmentResult }> {
   const controller = new AbortController();
@@ -294,6 +318,37 @@ export async function requestSentinelAssess(payload: {
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function pollSentinelAssessment(
+  assessmentId: string,
+  params?: { expectedFingerprint?: string; vaultUtxoRef?: string | null },
+): Promise<{
+  ok: boolean;
+  valid: boolean;
+  invalidationReason: string | null;
+  assessment: RiskAssessmentResult;
+}> {
+  const qs = new URLSearchParams();
+  if (params?.expectedFingerprint) qs.set("expectedFingerprint", params.expectedFingerprint);
+  if (params?.vaultUtxoRef) qs.set("vaultUtxoRef", params.vaultUtxoRef);
+  const query = qs.toString() ? `?${qs.toString()}` : "";
+  return fetchJsonWithTimeout(
+    `/api/sentinel/assessment/${encodeURIComponent(assessmentId)}${query}`,
+  );
+}
+
+export async function cancelSentinelAssessment(
+  assessmentId: string,
+  reason?: string,
+): Promise<{ ok: boolean; assessmentId: string; cancelled: boolean }> {
+  return fetchJsonWithTimeout(
+    `/api/sentinel/assessment/${encodeURIComponent(assessmentId)}/cancel`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    },
+  );
 }
 
 export async function runSentinelScenario(params: {

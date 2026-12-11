@@ -39,10 +39,15 @@ import { resolveNetwork } from "ai-financial-firewall-off-chain/node";
 import type {
   AuthorityRole,
   DataProvenance,
+  EvidenceProvenanceBreakdown,
   ReviewState,
   RiskAssessmentResult,
+  VaultRolesPublic,
 } from "../src/domain/types.js";
-import { PreflightSessionStore } from "./preflight-store.js";
+import {
+  PreflightSessionStore,
+  PreflightStoreSaturatedError,
+} from "./preflight-store.js";
 import {
   AiRiskSentinelService,
   COMPETITIVE_DEMO_SCENARIOS,
@@ -187,8 +192,44 @@ export interface CreateAppOptions {
   providerKindOverride?: "koios" | "blockfrost" | "yaci";
   tokenConfiguredOverride?: boolean;
   preflightTtlMs?: number;
+  maxPreflightRecords?: number;
   customNetworkInput?: ServerNetworkInput;
   sentinelServiceOverride?: AiRiskSentinelService;
+}
+
+function requiredAuthorityForOperation(op: string): AuthorityRole {
+  switch (op) {
+    case "renew_budget":
+      return "RENEWAL_AUTHORITY";
+    case "recover":
+      return "RECOVERY_AUTHORITY";
+    case "settings_launch":
+    case "settings_propose":
+    case "settings_apply":
+      return "SETTINGS_AUTHORITY";
+    case "spend":
+    case "deposit":
+    default:
+      return "OPERATOR";
+  }
+}
+
+function deriveRoleFromKeyHash(
+  keyHash: string | null | undefined,
+  roles?: VaultRolesPublic | null,
+  settingsAuthKeyHash?: string | null,
+): AuthorityRole {
+  if (!keyHash || !HEX56_RE.test(keyHash.trim())) return "READ_ONLY";
+  const norm = keyHash.trim().toLowerCase();
+  if (roles) {
+    if (norm === roles.operatorKeyHash.toLowerCase()) return "OPERATOR";
+    if (norm === roles.renewalAuthorityKeyHash.toLowerCase()) return "RENEWAL_AUTHORITY";
+    if (norm === roles.recoveryAuthorityKeyHash.toLowerCase()) return "RECOVERY_AUTHORITY";
+  }
+  if (settingsAuthKeyHash && norm === settingsAuthKeyHash.toLowerCase()) {
+    return "SETTINGS_AUTHORITY";
+  }
+  return "UNPRIVILEGED";
 }
 
 /**
@@ -246,7 +287,10 @@ export function createApp(options: CreateAppOptions = {}) {
   const PROVIDER_KIND = defaults.kind;
   const tokenConfigured = defaults.tokenConfigured;
 
-  const preflightStore = new PreflightSessionStore(options.preflightTtlMs);
+  const preflightStore = new PreflightSessionStore(
+    options.preflightTtlMs,
+    options.maxPreflightRecords,
+  );
   const sentinelService = options.sentinelServiceOverride ?? new AiRiskSentinelService();
   let lastLiveVaultPayload: Record<string, unknown> | null = null;
   let cachedDevnetNetwork: ServerNetworkInput | null =
@@ -815,8 +859,9 @@ export function createApp(options: CreateAppOptions = {}) {
           return res.status(409).json({
             ok: false,
             reviewState: "STALE_STATE",
-            category: "LEDGER_PHASE1",
-            error: `Wallet reports ${staleRefs.length} spent/stale UTxO(s) absent from ${ACTIVE_NETWORK} (${staleRefs.join(", ")}). Operation blocked safely.`,
+            category: "BFF_POLICY_REJECTION",
+            rejectionLayer: "BFF_PREVENTIVE",
+            error: `Wallet reports ${staleRefs.length} spent/stale UTxO(s) absent from ${ACTIVE_NETWORK} (${staleRefs.join(", ")}). Operation blocked safely before transaction build.`,
             staleRefs,
           });
         }
@@ -1195,130 +1240,223 @@ export function createApp(options: CreateAppOptions = {}) {
         return res.status(409).json({
           ok: false,
           reviewState: "STALE_STATE",
-          category: "LEDGER_PHASE1",
-          error: `Vault UTxO changed since last refresh (expected ${expectedVaultUtxoRef}, live ${snap.utxoRef}).`,
+          category: "BFF_POLICY_REJECTION",
+          rejectionLayer: "BFF_PREVENTIVE",
+          error: `Vault UTxO changed since last refresh (expected ${expectedVaultUtxoRef}, live ${snap.utxoRef}). Blocked preventively before build.`,
         });
       }
 
       if (operation === "spend") {
         const amountLovelace = validatePositiveLovelace(body.amountLovelace, "amountLovelace");
         const recipientAddress = validateTestnetAddress(body.recipientAddress, "recipientAddress");
-        const connectedRole = parseRoleFromRequest(body.connectedAuthority, "OPERATOR");
         const initiatorKeyHash =
           typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
             ? body.initiatorKeyHash.trim().toLowerCase()
             : activeVaultManifest.roles.operatorKeyHash;
+        const connectedRole =
+          typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+            ? deriveRoleFromKeyHash(initiatorKeyHash, activeVaultManifest.roles, activeSettingsManifest.authKeyHash)
+            : parseRoleFromRequest(body.connectedAuthority, "OPERATOR");
         const skipAi = Boolean(body.skipAi);
+        const syncAi = body.syncAi === true;
         const untrustedMemo =
           typeof body.untrustedMemo === "string" ? body.untrustedMemo : undefined;
+
+        const buildPreflightBreakdown = (params: {
+          preflightId: string | null;
+          txBodyHash: string | null;
+          requiredSigners: string[];
+          evalKind: "PLUTUS_V3_REAL" | "OFFCHAIN_PREFLIGHT" | "NONE";
+          evalPassed: boolean;
+          sessionStatus: string | null;
+        }): EvidenceProvenanceBreakdown => ({
+          verifiedOnChainFinancialState: {
+            verified: true,
+            source: primaryProvenance,
+            vaultPolicyId: snap.scripts.policyId,
+            vaultAddress: snap.scripts.vaultAddress,
+            settingsPolicyId: activeSettingsManifest.policyId,
+            settingsAddress: activeSettingsManifest.scriptAddress,
+            utxoRef: snap.utxoRef,
+            capitalLovelace: snap.capitalLovelace.toString(),
+            remainingMaobLovelace: snap.datum!.remainingBudget.toString(),
+            authorizationEpoch: snap.datum!.epoch.toString(),
+            settingsPaused: snap.settings?.paused ?? null,
+          },
+          clientDeclaredTransactionIntent: {
+            source: params.preflightId ? "VERIFIED_PREFLIGHT" : "CLIENT_DECLARED",
+            operation: "spend",
+            requestedAmountLovelace: amountLovelace.toString(),
+            recipientAddress,
+            declaredInitiatorKeyHash: initiatorKeyHash,
+            declaredAuthority: connectedRole,
+            cryptographicControlVerified: false,
+          },
+          verifiedTransactionPreflight: {
+            verified: Boolean(params.preflightId && params.evalPassed),
+            preflightId: params.preflightId,
+            sessionStatus: params.sessionStatus,
+            txBodyHash: params.txBodyHash,
+            requiredSigners: params.requiredSigners,
+            evaluationKind: params.evalKind,
+            evaluationPassed: params.evalPassed,
+          },
+          verifiedWitnessAuthorization: {
+            verified: false,
+            verifiedSignerKeyHashes: [],
+            note: "CIP-30 cryptographic witness signatures are verified only upon /api/tx/submit.",
+          },
+          ledgerConfirmedTransaction: {
+            confirmed: false,
+            txHash: null,
+            blockHash: null,
+            slot: null,
+          },
+          fieldProvenance: {
+            vaultPolicyId: primaryProvenance,
+            vaultAddress: primaryProvenance,
+            settingsState: primaryProvenance,
+            capitalLovelace: primaryProvenance,
+            remainingMaobLovelace: primaryProvenance,
+            authorizationEpoch: primaryProvenance,
+            requestedAmountLovelace: params.preflightId ? "VERIFIED_PREFLIGHT" : "CLIENT_DECLARED",
+            recipientAddress: params.preflightId ? "VERIFIED_PREFLIGHT" : "CLIENT_DECLARED",
+            authorityRole: "CLIENT_DECLARED",
+            requiredSigners: params.preflightId ? "VERIFIED_PREFLIGHT" : "UNVERIFIED",
+            vaultUtxoRef: primaryProvenance,
+            txBodyHash: params.txBodyHash ? "VERIFIED_PREFLIGHT" : "UNVERIFIED",
+            preflightId: params.preflightId ? "VERIFIED_PREFLIGHT" : "UNVERIFIED",
+            evaluationStatus: params.preflightId ? "VERIFIED_PREFLIGHT" : primaryProvenance,
+          },
+        });
 
         if (snap.settings?.paused) {
           sentinelService.recordRejectedAttempt({
             vaultPolicyId: snap.scripts.policyId,
             operation: "spend",
-            reason: "Protocol paused",
+            reason: "Protocol paused (preventive BFF check)",
             reviewState: "PROTOCOL_PAUSED",
             timestampMs: Date.now(),
             provenance: primaryProvenance,
           });
-          const riskAssessment = await sentinelService.assess(
-            {
-              requestId: `pf_rej_${Date.now()}`,
-              vaultPolicyId: snap.scripts.policyId,
-              authorizationEpoch: snap.datum.epoch.toString(),
-              operation: "spend",
-              requestedAmountLovelace: amountLovelace,
-              remainingMaobLovelace: snap.datum.remainingBudget,
-              initialMaobLovelace: snap.datum.initialBudget,
-              vaultCapitalLovelace: snap.capitalLovelace,
-              recipientAddress,
-              initiatorKeyHash,
-              connectedAuthority: connectedRole,
-              requiredAuthority: "OPERATOR",
-              settingsPaused: true,
-              vaultUtxoRef: snap.utxoRef,
-              txBodyHash: null,
-              preflightId: null,
-              reviewState: "PROTOCOL_PAUSED",
-              evaluationKind: "OFFCHAIN_PREFLIGHT",
-              evaluationPassed: false,
-              evaluationMessage:
-                "Protocol Settings pause_protocol is TRUE. Ordinary Spend is blocked on-chain.",
-              requestedAtMs: Date.now(),
-              dataFetchedAtMs: Date.now(),
-              network: ACTIVE_NETWORK,
-              primarySource: primaryProvenance,
-              staleUtxoDetected: false,
-              networkMismatchDetected: false,
-              providerInconsistent: false,
+          const riskInput = {
+            requestId: `pf_rej_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+            vaultPolicyId: snap.scripts.policyId,
+            authorizationEpoch: snap.datum.epoch.toString(),
+            operation: "spend" as const,
+            requestedAmountLovelace: amountLovelace,
+            remainingMaobLovelace: snap.datum.remainingBudget,
+            initialMaobLovelace: snap.datum.initialBudget,
+            vaultCapitalLovelace: snap.capitalLovelace,
+            recipientAddress,
+            initiatorKeyHash,
+            connectedAuthority: connectedRole,
+            requiredAuthority: "OPERATOR" as const,
+            settingsPaused: true,
+            vaultUtxoRef: snap.utxoRef,
+            txBodyHash: null,
+            preflightId: null,
+            reviewState: "PROTOCOL_PAUSED" as const,
+            evaluationKind: "OFFCHAIN_PREFLIGHT" as const,
+            evaluationPassed: false,
+            evaluationMessage:
+              "BFF preventive check: Protocol Settings pause_protocol is TRUE. Ordinary Spend is blocked before Plutus evaluator.",
+            requestedAtMs: Date.now(),
+            dataFetchedAtMs: Date.now(),
+            network: ACTIVE_NETWORK,
+            primarySource: primaryProvenance,
+            staleUtxoDetected: false,
+            networkMismatchDetected: false,
+            providerInconsistent: false,
             history: [],
             rejectedAttempts: [],
             untrustedMemo,
             verifiedServerSide: true,
-          },
-          { skipAi, aiTimeoutOverrideMs: 12_000 },
-        );
-        return res.status(400).type("application/json").send(
-          safeJsonStringify({
-            ok: false,
-            reviewState: "PROTOCOL_PAUSED",
-            category: "VALIDATOR_PHASE2",
-            error: "Protocol Settings pause_protocol is TRUE. Ordinary Spend is blocked on-chain.",
-            riskAssessment,
-          }),
-        );
+            provenanceBreakdown: buildPreflightBreakdown({
+              preflightId: null,
+              txBodyHash: null,
+              requiredSigners: [],
+              evalKind: "OFFCHAIN_PREFLIGHT",
+              evalPassed: false,
+              sessionStatus: null,
+            }),
+          };
+          const riskAssessment = syncAi
+            ? await sentinelService.assess(riskInput, { skipAi })
+            : sentinelService.assessAsync(riskInput, { skipAi }).assessment;
+          return res.status(400).type("application/json").send(
+            safeJsonStringify({
+              ok: false,
+              reviewState: "PROTOCOL_PAUSED",
+              category: "BFF_POLICY_REJECTION",
+              rejectionLayer: "BFF_PREVENTIVE",
+              assessmentId: riskAssessment.requestId,
+              error: "Protocol Settings pause_protocol is TRUE. Ordinary Spend is blocked preventively by BFF (on-chain validator also enforces INV09).",
+              riskAssessment,
+            }),
+          );
         }
         if (amountLovelace > snap.datum.remainingBudget) {
           sentinelService.recordRejectedAttempt({
             vaultPolicyId: snap.scripts.policyId,
             operation: "spend",
-            reason: "Requested debit exceeds remaining MAOB",
+            reason: "Requested debit exceeds remaining MAOB (preventive BFF check)",
             reviewState: "INSUFFICIENT_BUDGET",
             timestampMs: Date.now(),
             provenance: primaryProvenance,
           });
-          const riskAssessment = await sentinelService.assess(
-            {
-              requestId: `pf_rej_${Date.now()}`,
-              vaultPolicyId: snap.scripts.policyId,
-              authorizationEpoch: snap.datum.epoch.toString(),
-              operation: "spend",
-              requestedAmountLovelace: amountLovelace,
-              remainingMaobLovelace: snap.datum.remainingBudget,
-              initialMaobLovelace: snap.datum.initialBudget,
-              vaultCapitalLovelace: snap.capitalLovelace,
-              recipientAddress,
-              initiatorKeyHash,
-              connectedAuthority: connectedRole,
-              requiredAuthority: "OPERATOR",
-              settingsPaused: snap.settings?.paused ?? false,
-              vaultUtxoRef: snap.utxoRef,
-              txBodyHash: null,
+          const riskInput = {
+            requestId: `pf_rej_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+            vaultPolicyId: snap.scripts.policyId,
+            authorizationEpoch: snap.datum.epoch.toString(),
+            operation: "spend" as const,
+            requestedAmountLovelace: amountLovelace,
+            remainingMaobLovelace: snap.datum.remainingBudget,
+            initialMaobLovelace: snap.datum.initialBudget,
+            vaultCapitalLovelace: snap.capitalLovelace,
+            recipientAddress,
+            initiatorKeyHash,
+            connectedAuthority: connectedRole,
+            requiredAuthority: "OPERATOR" as const,
+            settingsPaused: snap.settings?.paused ?? false,
+            vaultUtxoRef: snap.utxoRef,
+            txBodyHash: null,
+            preflightId: null,
+            reviewState: "INSUFFICIENT_BUDGET" as const,
+            evaluationKind: "OFFCHAIN_PREFLIGHT" as const,
+            evaluationPassed: false,
+            evaluationMessage: `BFF preventive check: Requested debit (${amountLovelace.toString()} lovelace) exceeds remaining MAOB (${snap.datum.remainingBudget.toString()} lovelace).`,
+            requestedAtMs: Date.now(),
+            dataFetchedAtMs: Date.now(),
+            network: ACTIVE_NETWORK,
+            primarySource: primaryProvenance,
+            staleUtxoDetected: false,
+            networkMismatchDetected: false,
+            providerInconsistent: false,
+            history: [],
+            rejectedAttempts: [],
+            untrustedMemo,
+            verifiedServerSide: true,
+            provenanceBreakdown: buildPreflightBreakdown({
               preflightId: null,
-              reviewState: "INSUFFICIENT_BUDGET",
-              evaluationKind: "OFFCHAIN_PREFLIGHT",
-              evaluationPassed: false,
-              evaluationMessage: `Requested debit (${amountLovelace.toString()} lovelace) exceeds remaining MAOB (${snap.datum.remainingBudget.toString()} lovelace).`,
-              requestedAtMs: Date.now(),
-              dataFetchedAtMs: Date.now(),
-              network: ACTIVE_NETWORK,
-              primarySource: primaryProvenance,
-              staleUtxoDetected: false,
-              networkMismatchDetected: false,
-              providerInconsistent: false,
-              history: [],
-              rejectedAttempts: [],
-              untrustedMemo,
-              verifiedServerSide: true,
-            },
-            { skipAi, aiTimeoutOverrideMs: 12_000 },
-          );
+              txBodyHash: null,
+              requiredSigners: [],
+              evalKind: "OFFCHAIN_PREFLIGHT",
+              evalPassed: false,
+              sessionStatus: null,
+            }),
+          };
+          const riskAssessment = syncAi
+            ? await sentinelService.assess(riskInput, { skipAi })
+            : sentinelService.assessAsync(riskInput, { skipAi }).assessment;
           return res.status(400).type("application/json").send(
             safeJsonStringify({
               ok: false,
               reviewState: "INSUFFICIENT_BUDGET",
-              category: "VALIDATOR_PHASE2",
-              error: `Requested debit (${amountLovelace.toString()} lovelace) exceeds remaining MAOB (${snap.datum.remainingBudget.toString()} lovelace).`,
+              category: "BFF_POLICY_REJECTION",
+              rejectionLayer: "BFF_PREVENTIVE",
+              assessmentId: riskAssessment.requestId,
+              error: `Requested debit (${amountLovelace.toString()} lovelace) exceeds remaining MAOB (${snap.datum.remainingBudget.toString()} lovelace). Blocked preventively by BFF before Plutus evaluator.`,
               riskAssessment,
             }),
           );
@@ -1347,6 +1485,8 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultAddress: snap.scripts.vaultAddress,
           vaultPolicyId: snap.scripts.policyId,
           vaultUtxoRef: snap.utxoRef,
+          vaultRoles: activeVaultManifest.roles,
+          requiredAuthority: "OPERATOR",
           authorizationEpoch: snap.datum.epoch.toString(),
           amountLovelace: amountLovelace.toString(),
           remainingMaobLovelace: snap.datum.remainingBudget.toString(),
@@ -1365,48 +1505,57 @@ export function createApp(options: CreateAppOptions = {}) {
           built,
           inspection,
         });
-        const riskAssessment = await sentinelService.assess(
-          {
-            requestId: session.preflightId,
-            vaultPolicyId: snap.scripts.policyId,
-            authorizationEpoch: snap.datum.epoch.toString(),
-            operation: "spend",
-            requestedAmountLovelace: amountLovelace,
-            remainingMaobLovelace: snap.datum.remainingBudget,
-            initialMaobLovelace: snap.datum.initialBudget,
-            vaultCapitalLovelace: snap.capitalLovelace,
-            recipientAddress,
-            initiatorKeyHash,
-            connectedAuthority: connectedRole,
-            requiredAuthority: "OPERATOR",
-            settingsPaused: snap.settings?.paused ?? false,
-            vaultUtxoRef: snap.utxoRef,
-            txBodyHash: built.txHash,
+        const spendRiskInput = {
+          requestId: session.preflightId,
+          vaultPolicyId: snap.scripts.policyId,
+          authorizationEpoch: snap.datum.epoch.toString(),
+          operation: "spend" as const,
+          requestedAmountLovelace: amountLovelace,
+          remainingMaobLovelace: snap.datum.remainingBudget,
+          initialMaobLovelace: snap.datum.initialBudget,
+          vaultCapitalLovelace: snap.capitalLovelace,
+          recipientAddress,
+          initiatorKeyHash,
+          connectedAuthority: connectedRole,
+          requiredAuthority: "OPERATOR" as const,
+          settingsPaused: snap.settings?.paused ?? false,
+          vaultUtxoRef: snap.utxoRef,
+          txBodyHash: built.txHash,
+          preflightId: session.preflightId,
+          reviewState: "READY_FOR_SIGNATURE" as const,
+          evaluationKind: "PLUTUS_V3_REAL" as const,
+          evaluationPassed: true,
+          evaluationMessage: "Plutus V3 spend validator evaluated successfully.",
+          requestedAtMs: Date.now(),
+          dataFetchedAtMs: Date.now(),
+          network: ACTIVE_NETWORK,
+          primarySource: primaryProvenance,
+          staleUtxoDetected: false,
+          networkMismatchDetected: false,
+          providerInconsistent: false,
+          history: [],
+          rejectedAttempts: [],
+          untrustedMemo,
+          verifiedServerSide: true,
+          provenanceBreakdown: buildPreflightBreakdown({
             preflightId: session.preflightId,
-            reviewState: "READY_FOR_SIGNATURE",
-            evaluationKind: "PLUTUS_V3_REAL",
-            evaluationPassed: true,
-            evaluationMessage: "Plutus V3 spend validator evaluated successfully.",
-            requestedAtMs: Date.now(),
-            dataFetchedAtMs: Date.now(),
-            network: ACTIVE_NETWORK,
-            primarySource: primaryProvenance,
-            staleUtxoDetected: false,
-            networkMismatchDetected: false,
-            providerInconsistent: false,
-            history: [],
-            rejectedAttempts: [],
-            untrustedMemo,
-            verifiedServerSide: true,
-          },
-          { skipAi, aiTimeoutOverrideMs: 12_000 },
-        );
+            txBodyHash: built.txHash,
+            requiredSigners: inspection.requiredSigners,
+            evalKind: "PLUTUS_V3_REAL",
+            evalPassed: true,
+            sessionStatus: session.status,
+          }),
+        };
+        const riskAssessment = syncAi
+          ? await sentinelService.assess(spendRiskInput, { skipAi })
+          : sentinelService.assessAsync(spendRiskInput, { skipAi }).assessment;
         session.riskAssessmentId = riskAssessment.requestId;
         session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
             preflightId: session.preflightId,
+            assessmentId: riskAssessment.requestId,
             reviewState: "READY_FOR_SIGNATURE",
             operation,
             txHash: built.txHash,
@@ -1438,6 +1587,7 @@ export function createApp(options: CreateAppOptions = {}) {
       if (operation === "deposit") {
         const amountLovelace = validatePositiveLovelace(body.amountLovelace, "amountLovelace");
         const skipAi = Boolean(body.skipAi);
+        const syncAi = body.syncAi === true;
         const { built, nextDatum, nextCapitalLovelace } = await contract.buildDeposit({
           config,
           payerWallet: readOnlyWallet,
@@ -1445,12 +1595,18 @@ export function createApp(options: CreateAppOptions = {}) {
           depositLovelace: amountLovelace,
         });
         const inspection = inspectTransactionCbor(built.tx);
+        const depKeyHash =
+          typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+            ? body.initiatorKeyHash.trim().toLowerCase()
+            : activeVaultManifest.roles.operatorKeyHash;
         const session = preflightStore.create({
           operation,
           network: ACTIVE_NETWORK,
           vaultAddress: snap.scripts.vaultAddress,
           vaultPolicyId: snap.scripts.policyId,
           vaultUtxoRef: snap.utxoRef,
+          vaultRoles: activeVaultManifest.roles,
+          requiredAuthority: "OPERATOR",
           authorizationEpoch: snap.datum.epoch.toString(),
           amountLovelace: amountLovelace.toString(),
           remainingMaobLovelace: snap.datum.remainingBudget.toString(),
@@ -1458,54 +1614,57 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultCapitalLovelace: snap.capitalLovelace.toString(),
           payerAddress,
           payerAddresses,
-          walletAccountKeyHash:
-            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
-              ? body.initiatorKeyHash.trim().toLowerCase()
-              : activeVaultManifest.roles.operatorKeyHash,
+          walletAccountKeyHash: depKeyHash,
           collateralRef: collateralCheck.selectedCollateralRef,
+          settingsAddress: activeSettingsManifest.scriptAddress,
+          settingsPolicyId: activeSettingsManifest.policyId,
+          settingsTokenNameHex: activeSettingsManifest.tokenNameHex,
+          settingsUtxoRef: snap.settingsUtxoRef,
+          settingsPausedAtReview: snap.settings?.paused ?? false,
           built,
           inspection,
         });
-        const riskAssessment = await sentinelService.assess(
-          {
-            requestId: session.preflightId,
-            vaultPolicyId: snap.scripts.policyId,
-            authorizationEpoch: snap.datum.epoch.toString(),
-            operation: "deposit",
-            requestedAmountLovelace: amountLovelace,
-            remainingMaobLovelace: snap.datum.remainingBudget,
-            initialMaobLovelace: snap.datum.initialBudget,
-            vaultCapitalLovelace: snap.capitalLovelace,
-            initiatorKeyHash: activeVaultManifest.roles.operatorKeyHash,
-            connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "OPERATOR"),
-            requiredAuthority: "OPERATOR",
-            settingsPaused: snap.settings?.paused ?? false,
-            vaultUtxoRef: snap.utxoRef,
-            txBodyHash: built.txHash,
-            preflightId: session.preflightId,
-            reviewState: "READY_FOR_SIGNATURE",
-            evaluationKind: "PLUTUS_V3_REAL",
-            evaluationPassed: true,
-            evaluationMessage: "Plutus V3 deposit validator evaluated successfully (MAOB unchanged per INV04).",
-            requestedAtMs: Date.now(),
-            dataFetchedAtMs: Date.now(),
-            network: ACTIVE_NETWORK,
-            primarySource: primaryProvenance,
-            staleUtxoDetected: false,
-            networkMismatchDetected: false,
-            providerInconsistent: false,
-            history: [],
-            rejectedAttempts: [],
-            verifiedServerSide: true,
-          },
-          { skipAi, aiTimeoutOverrideMs: 12_000 },
-        );
+        const depRiskInput = {
+          requestId: session.preflightId,
+          vaultPolicyId: snap.scripts.policyId,
+          authorizationEpoch: snap.datum.epoch.toString(),
+          operation: "deposit" as const,
+          requestedAmountLovelace: amountLovelace,
+          remainingMaobLovelace: snap.datum.remainingBudget,
+          initialMaobLovelace: snap.datum.initialBudget,
+          vaultCapitalLovelace: snap.capitalLovelace,
+          initiatorKeyHash: depKeyHash,
+          connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "OPERATOR"),
+          requiredAuthority: "OPERATOR" as const,
+          settingsPaused: snap.settings?.paused ?? false,
+          vaultUtxoRef: snap.utxoRef,
+          txBodyHash: built.txHash,
+          preflightId: session.preflightId,
+          reviewState: "READY_FOR_SIGNATURE" as const,
+          evaluationKind: "PLUTUS_V3_REAL" as const,
+          evaluationPassed: true,
+          evaluationMessage: "Plutus V3 deposit validator evaluated successfully (MAOB unchanged per INV04).",
+          requestedAtMs: Date.now(),
+          dataFetchedAtMs: Date.now(),
+          network: ACTIVE_NETWORK,
+          primarySource: primaryProvenance,
+          staleUtxoDetected: false,
+          networkMismatchDetected: false,
+          providerInconsistent: false,
+          history: [],
+          rejectedAttempts: [],
+          verifiedServerSide: true,
+        };
+        const riskAssessment = syncAi
+          ? await sentinelService.assess(depRiskInput, { skipAi })
+          : sentinelService.assessAsync(depRiskInput, { skipAi }).assessment;
         session.riskAssessmentId = riskAssessment.requestId;
         session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
             preflightId: session.preflightId,
+            assessmentId: riskAssessment.requestId,
             reviewState: "READY_FOR_SIGNATURE",
             operation,
             txHash: built.txHash,
@@ -1540,6 +1699,7 @@ export function createApp(options: CreateAppOptions = {}) {
           "newBudgetLovelace",
         );
         const skipAi = Boolean(body.skipAi);
+        const syncAi = body.syncAi === true;
         const { built, nextDatum, nextCapitalLovelace } = await contract.buildRenewBudget({
           config,
           payerWallet: readOnlyWallet,
@@ -1547,12 +1707,18 @@ export function createApp(options: CreateAppOptions = {}) {
           newBudgetLovelace,
         });
         const inspection = inspectTransactionCbor(built.tx);
+        const renKeyHash =
+          typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+            ? body.initiatorKeyHash.trim().toLowerCase()
+            : activeVaultManifest.roles.renewalAuthorityKeyHash;
         const session = preflightStore.create({
           operation,
           network: ACTIVE_NETWORK,
           vaultAddress: snap.scripts.vaultAddress,
           vaultPolicyId: snap.scripts.policyId,
           vaultUtxoRef: snap.utxoRef,
+          vaultRoles: activeVaultManifest.roles,
+          requiredAuthority: "RENEWAL_AUTHORITY",
           authorizationEpoch: snap.datum.epoch.toString(),
           amountLovelace: newBudgetLovelace.toString(),
           remainingMaobLovelace: snap.datum.remainingBudget.toString(),
@@ -1560,54 +1726,57 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultCapitalLovelace: snap.capitalLovelace.toString(),
           payerAddress,
           payerAddresses,
-          walletAccountKeyHash:
-            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
-              ? body.initiatorKeyHash.trim().toLowerCase()
-              : activeVaultManifest.roles.renewalAuthorityKeyHash,
+          walletAccountKeyHash: renKeyHash,
           collateralRef: collateralCheck.selectedCollateralRef,
+          settingsAddress: activeSettingsManifest.scriptAddress,
+          settingsPolicyId: activeSettingsManifest.policyId,
+          settingsTokenNameHex: activeSettingsManifest.tokenNameHex,
+          settingsUtxoRef: snap.settingsUtxoRef,
+          settingsPausedAtReview: snap.settings?.paused ?? false,
           built,
           inspection,
         });
-        const riskAssessment = await sentinelService.assess(
-          {
-            requestId: session.preflightId,
-            vaultPolicyId: snap.scripts.policyId,
-            authorizationEpoch: snap.datum.epoch.toString(),
-            operation: "renew_budget",
-            requestedAmountLovelace: newBudgetLovelace,
-            remainingMaobLovelace: snap.datum.remainingBudget,
-            initialMaobLovelace: snap.datum.initialBudget,
-            vaultCapitalLovelace: snap.capitalLovelace,
-            initiatorKeyHash: activeVaultManifest.roles.renewalAuthorityKeyHash,
-            connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "RENEWAL_AUTHORITY"),
-            requiredAuthority: "RENEWAL_AUTHORITY",
-            settingsPaused: snap.settings?.paused ?? false,
-            vaultUtxoRef: snap.utxoRef,
-            txBodyHash: built.txHash,
-            preflightId: session.preflightId,
-            reviewState: "READY_FOR_SIGNATURE",
-            evaluationKind: "PLUTUS_V3_REAL",
-            evaluationPassed: true,
-            evaluationMessage: "Plutus V3 RenewBudget validator evaluated successfully.",
-            requestedAtMs: Date.now(),
-            dataFetchedAtMs: Date.now(),
-            network: ACTIVE_NETWORK,
-            primarySource: primaryProvenance,
-            staleUtxoDetected: false,
-            networkMismatchDetected: false,
-            providerInconsistent: false,
-            history: [],
-            rejectedAttempts: [],
-            verifiedServerSide: true,
-          },
-          { skipAi, aiTimeoutOverrideMs: 12_000 },
-        );
+        const renRiskInput = {
+          requestId: session.preflightId,
+          vaultPolicyId: snap.scripts.policyId,
+          authorizationEpoch: snap.datum.epoch.toString(),
+          operation: "renew_budget" as const,
+          requestedAmountLovelace: newBudgetLovelace,
+          remainingMaobLovelace: snap.datum.remainingBudget,
+          initialMaobLovelace: snap.datum.initialBudget,
+          vaultCapitalLovelace: snap.capitalLovelace,
+          initiatorKeyHash: renKeyHash,
+          connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "RENEWAL_AUTHORITY"),
+          requiredAuthority: "RENEWAL_AUTHORITY" as const,
+          settingsPaused: snap.settings?.paused ?? false,
+          vaultUtxoRef: snap.utxoRef,
+          txBodyHash: built.txHash,
+          preflightId: session.preflightId,
+          reviewState: "READY_FOR_SIGNATURE" as const,
+          evaluationKind: "PLUTUS_V3_REAL" as const,
+          evaluationPassed: true,
+          evaluationMessage: "Plutus V3 RenewBudget validator evaluated successfully.",
+          requestedAtMs: Date.now(),
+          dataFetchedAtMs: Date.now(),
+          network: ACTIVE_NETWORK,
+          primarySource: primaryProvenance,
+          staleUtxoDetected: false,
+          networkMismatchDetected: false,
+          providerInconsistent: false,
+          history: [],
+          rejectedAttempts: [],
+          verifiedServerSide: true,
+        };
+        const riskAssessment = syncAi
+          ? await sentinelService.assess(renRiskInput, { skipAi })
+          : sentinelService.assessAsync(renRiskInput, { skipAi }).assessment;
         session.riskAssessmentId = riskAssessment.requestId;
         session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
         return res.type("application/json").send(
           safeJsonStringify({
             ok: true,
             preflightId: session.preflightId,
+            assessmentId: riskAssessment.requestId,
             reviewState: "READY_FOR_SIGNATURE",
             operation,
             txHash: built.txHash,
@@ -1644,12 +1813,18 @@ export function createApp(options: CreateAppOptions = {}) {
           vaultUtxo: snap.utxo,
         });
         const inspection = inspectTransactionCbor(built.tx);
+        const recKeyHash =
+          typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+            ? body.initiatorKeyHash.trim().toLowerCase()
+            : activeVaultManifest.roles.recoveryAuthorityKeyHash;
         const session = preflightStore.create({
           operation,
           network: ACTIVE_NETWORK,
           vaultAddress: snap.scripts.vaultAddress,
           vaultPolicyId: snap.scripts.policyId,
           vaultUtxoRef: snap.utxoRef,
+          vaultRoles: activeVaultManifest.roles,
+          requiredAuthority: "RECOVERY_AUTHORITY",
           authorizationEpoch: snap.datum.epoch.toString(),
           amountLovelace: recoveredLovelace.toString(),
           remainingMaobLovelace: snap.datum.remainingBudget.toString(),
@@ -1658,15 +1833,19 @@ export function createApp(options: CreateAppOptions = {}) {
           recipientAddress: config.recoveryDestination,
           payerAddress,
           payerAddresses,
-          walletAccountKeyHash:
-            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
-              ? body.initiatorKeyHash.trim().toLowerCase()
-              : activeVaultManifest.roles.recoveryAuthorityKeyHash,
+          walletAccountKeyHash: recKeyHash,
           collateralRef: collateralCheck.selectedCollateralRef,
+          settingsAddress: activeSettingsManifest.scriptAddress,
+          settingsPolicyId: activeSettingsManifest.policyId,
+          settingsTokenNameHex: activeSettingsManifest.tokenNameHex,
+          settingsUtxoRef: snap.settingsUtxoRef,
+          settingsPausedAtReview: snap.settings?.paused ?? false,
           built,
           inspection,
         });
-        const riskAssessment = await sentinelService.assess(
+        // QA009-03: Emergency Recovery NEVER blocks waiting for the AI model!
+        // Always decoupled via assessAsync (returns instant deterministic Layer A).
+        const { assessment: riskAssessment } = sentinelService.assessAsync(
           {
             requestId: session.preflightId,
             vaultPolicyId: snap.scripts.policyId,
@@ -1677,7 +1856,7 @@ export function createApp(options: CreateAppOptions = {}) {
             initialMaobLovelace: snap.datum.initialBudget,
             vaultCapitalLovelace: snap.capitalLovelace,
             recipientAddress: config.recoveryDestination,
-            initiatorKeyHash: activeVaultManifest.roles.recoveryAuthorityKeyHash,
+            initiatorKeyHash: recKeyHash,
             connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "RECOVERY_AUTHORITY"),
             requiredAuthority: "RECOVERY_AUTHORITY",
             settingsPaused: snap.settings?.paused ?? false,
@@ -1699,8 +1878,7 @@ export function createApp(options: CreateAppOptions = {}) {
             rejectedAttempts: [],
             verifiedServerSide: true,
           },
-          // QA008-05: Never allow AI latency to block emergency Recovery (strict 4s cap -> instant deterministic fallback)
-          { skipAi, aiTimeoutOverrideMs: 4_000 },
+          { skipAi },
         );
         session.riskAssessmentId = riskAssessment.requestId;
         session.riskInputFingerprint = riskAssessment.binding.inputFingerprint;
@@ -1708,6 +1886,7 @@ export function createApp(options: CreateAppOptions = {}) {
           safeJsonStringify({
             ok: true,
             preflightId: session.preflightId,
+            assessmentId: riskAssessment.requestId,
             reviewState: "READY_FOR_SIGNATURE",
             operation,
             txHash: built.txHash,
@@ -1745,11 +1924,23 @@ export function createApp(options: CreateAppOptions = {}) {
         error: `Unsupported operation "${operation}".`,
       });
     } catch (err) {
+      if (err instanceof PreflightStoreSaturatedError) {
+        return res.status(503).json({
+          ok: false,
+          reviewState: "PROVIDER_UNAVAILABLE",
+          category: "BFF_POLICY_REJECTION",
+          rejectionLayer: "BFF_PREVENTIVE",
+          code: err.code,
+          error: err.message,
+          lockMetrics: preflightStore.getLockMetrics(),
+        });
+      }
       if (err instanceof TxIntegrityError) {
         return res.status(403).json({
           ok: false,
           reviewState: "BLOCKED_BY_POLICY",
-          category: "OFFCHAIN_VALIDATION",
+          category: "BFF_POLICY_REJECTION",
+          rejectionLayer: "BFF_PREVENTIVE",
           code: err.code,
           error: err.message,
         });
@@ -1849,6 +2040,7 @@ export function createApp(options: CreateAppOptions = {}) {
           ok: false,
           code,
           category,
+          rejectionLayer: "BFF_PREVENTIVE",
           error,
         });
       };
@@ -1914,8 +2106,8 @@ export function createApp(options: CreateAppOptions = {}) {
           return rejectBeforeSubmit(
             409,
             "UTXO_SPENT_AFTER_REVIEW",
-            "LEDGER_PHASE1",
-            `Vault input UTxO ${session.vaultUtxoRef} was spent after preflight review. Submission aborted before provider.`,
+            "BFF_POLICY_REJECTION",
+            `Vault input UTxO ${session.vaultUtxoRef} was spent after preflight review. Submission aborted preventively before provider.`,
           );
         }
       }
@@ -1952,8 +2144,8 @@ export function createApp(options: CreateAppOptions = {}) {
           return rejectBeforeSubmit(
             409,
             "OPERATIONAL_INPUT_SPENT",
-            "LEDGER_PHASE1",
-            `Operational input UTxO ${r} was spent or unavailable after preflight review. Submission aborted before provider.`,
+            "BFF_POLICY_REJECTION",
+            `Operational input UTxO ${r} was spent or unavailable after preflight review. Submission aborted preventively before provider.`,
           );
         }
       }
@@ -1969,8 +2161,8 @@ export function createApp(options: CreateAppOptions = {}) {
           return rejectBeforeSubmit(
             409,
             "COLLATERAL_INPUT_SPENT",
-            "LEDGER_PHASE1",
-            `Collateral UTxO ${colRef} was spent after preflight review. Submission aborted before provider.`,
+            "BFF_POLICY_REJECTION",
+            `Collateral UTxO ${colRef} was spent after preflight review. Submission aborted preventively before provider.`,
           );
         }
       }
@@ -1993,8 +2185,8 @@ export function createApp(options: CreateAppOptions = {}) {
           return rejectBeforeSubmit(
             409,
             "REFERENCE_INPUT_SPENT",
-            "LEDGER_PHASE1",
-            "Settings reference input UTxO is missing or spent on-chain. Submission aborted before provider.",
+            "BFF_POLICY_REJECTION",
+            "Settings reference input UTxO is missing or spent on-chain. Submission aborted preventively before provider.",
           );
         }
         const liveSettingsRef = `${freshSettings.utxo.input.txHash.toLowerCase()}#${freshSettings.utxo.input.outputIndex}`;
@@ -2005,16 +2197,16 @@ export function createApp(options: CreateAppOptions = {}) {
           return rejectBeforeSubmit(
             409,
             "REFERENCE_INPUT_SPENT",
-            "LEDGER_PHASE1",
-            `Settings reference input changed after review (live=${liveSettingsRef}). Submission aborted before provider.`,
+            "BFF_POLICY_REJECTION",
+            `Settings reference input changed after review (live=${liveSettingsRef}). Submission aborted preventively before provider.`,
           );
         }
         if (session.operation === "spend" && freshSettings.state.paused) {
           return rejectBeforeSubmit(
             409,
             "SETTINGS_STATE_CHANGED",
-            "VALIDATOR_PHASE2",
-            "Protocol Settings transitioned to PAUSED after preflight review. Ordinary Spend aborted before provider.",
+            "BFF_POLICY_REJECTION",
+            "Protocol Settings transitioned to PAUSED after preflight review. Ordinary Spend aborted preventively before provider.",
           );
         }
       }
@@ -2032,8 +2224,8 @@ export function createApp(options: CreateAppOptions = {}) {
               return rejectBeforeSubmit(
                 409,
                 "TX_VALIDITY_EXPIRED",
-                "LEDGER_PHASE1",
-                `Transaction TTL slot (${verifiedInspection.ttlSlot}) already passed (current slot ${currentSlot}).`,
+                "BFF_POLICY_REJECTION",
+                `Transaction TTL slot (${verifiedInspection.ttlSlot}) already passed (current slot ${currentSlot}). Aborted preventively before provider.`,
               );
             }
             if (
@@ -2043,8 +2235,8 @@ export function createApp(options: CreateAppOptions = {}) {
               return rejectBeforeSubmit(
                 409,
                 "TX_NOT_YET_VALID",
-                "LEDGER_PHASE1",
-                `Transaction validityStart slot (${verifiedInspection.validityStartSlot}) not yet reached (current slot ${currentSlot}).`,
+                "BFF_POLICY_REJECTION",
+                `Transaction validityStart slot (${verifiedInspection.validityStartSlot}) not yet reached (current slot ${currentSlot}). Aborted preventively before provider.`,
               );
             }
           }
@@ -2194,9 +2386,16 @@ export function createApp(options: CreateAppOptions = {}) {
       try {
         const txInfo = await provider.fetchTxInfo(txHash);
         if (txInfo && txInfo.hash) {
+          const slotNum =
+            typeof txInfo.slot === "number" ? txInfo.slot : Number(txInfo.slot ?? 0) || null;
           sentinelService.confirmEventByTxHash(txInfo.hash, {
             blockHash: txInfo.block ?? null,
-            slot: typeof txInfo.slot === "number" ? txInfo.slot : Number(txInfo.slot ?? 0) || null,
+            slot: slotNum,
+          });
+          // QA009-01: Promote SUBMITTED/UNKNOWN session -> CONFIRMED and safely release input/collateral locks
+          preflightStore.markConfirmedByTxHash(txInfo.hash, {
+            blockHash: txInfo.block ?? null,
+            slot: slotNum,
           });
           return res.json({
             ok: true,
@@ -2222,10 +2421,118 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  // 9. RUN008 / RUN009 — AI Risk Sentinel Endpoints (Strictly Read-Only, Advisory, Zero Wallet/Submit Access)
+  // 8b. QA009-01: Explicit verifiable lock reconciliation for SUBMITTED / UNKNOWN sessions
+  app.post("/api/tx/reconcile", async (req, res) => {
+    try {
+      const body = req.body as { preflightId?: unknown; txHash?: unknown };
+      const target =
+        typeof body.preflightId === "string" && body.preflightId.trim()
+          ? body.preflightId.trim()
+          : typeof body.txHash === "string" && HEX64_RE.test(body.txHash.trim())
+            ? body.txHash.trim().toLowerCase()
+            : null;
+      if (!target) {
+        return res.status(400).json({
+          ok: false,
+          category: "OFFCHAIN_VALIDATION",
+          error: "Provide preflightId or valid 64-char hex txHash to reconcile.",
+        });
+      }
+      const result = await preflightStore.reconcileSession(target, provider);
+      if (result.outcome === "CONFIRMED" && result.txHash) {
+        sentinelService.confirmEventByTxHash(result.txHash);
+      }
+      return res.json({
+        ok: true,
+        reconciliation: result,
+        lockMetrics: preflightStore.getLockMetrics(),
+      });
+    } catch (err) {
+      const classified = classifyError(err);
+      return res.status(503).json({
+        ok: false,
+        category: classified.category,
+        error: sanitizeErrorMessage(classified.sanitizedMessage),
+      });
+    }
+  });
+
+  app.get("/api/tx/locks", (_req, res) => {
+    return res.json({ ok: true, ...preflightStore.getLockMetrics() });
+  });
+
+  // 9. RUN008 / RUN009 / RUN009.01 — AI Risk Sentinel Endpoints (Strictly Read-Only, Advisory, Zero Wallet/Submit Access)
   app.get("/api/sentinel/health", async (_req, res) => {
     const health = await sentinelService.checkHealth();
-    return res.json(health);
+    return res.json({ ...health, queueStats: sentinelService.getQueueStats() });
+  });
+
+  // 9b. QA009-03: Poll asynchronous Layer B AI contextual assessment with staleness validation
+  app.get("/api/sentinel/assessment/:assessmentId", (req, res) => {
+    const assessmentId = String(req.params.assessmentId ?? "").trim();
+    if (!assessmentId) {
+      return res.status(400).json({ ok: false, error: "assessmentId is required." });
+    }
+    const assessment = sentinelService.getAssessmentById(assessmentId);
+    if (!assessment) {
+      return res.status(404).json({ ok: false, error: "Assessment not found or evicted." });
+    }
+
+    let valid = !assessment.binding.stale;
+    let invalidationReason: string | null = valid
+      ? null
+      : assessment.aiAssessment.degradedReason ?? "STALE_ASSESSMENT: assessment was invalidated.";
+
+    const expectedFingerprint =
+      typeof req.query.expectedFingerprint === "string" && req.query.expectedFingerprint.trim()
+        ? req.query.expectedFingerprint.trim()
+        : null;
+    if (expectedFingerprint && expectedFingerprint !== assessment.binding.inputFingerprint) {
+      valid = false;
+      invalidationReason =
+        "STALE_ASSESSMENT: transaction parameters (amount, recipient, epoch, UTxO, or Settings state) changed.";
+      sentinelService.cancelAssessment(assessmentId, invalidationReason);
+    }
+
+    const expectedUtxo =
+      typeof req.query.vaultUtxoRef === "string" && req.query.vaultUtxoRef.trim()
+        ? req.query.vaultUtxoRef.trim()
+        : null;
+    if (expectedUtxo && assessment.binding.vaultUtxoRef && expectedUtxo !== assessment.binding.vaultUtxoRef) {
+      valid = false;
+      invalidationReason = `STALE_ASSESSMENT: vault UTxO changed (assessed=${assessment.binding.vaultUtxoRef}, current=${expectedUtxo}).`;
+      sentinelService.cancelAssessment(assessmentId, invalidationReason);
+    }
+
+    if (assessment.binding.preflightId) {
+      const rec = preflightStore.getRecord(assessment.binding.preflightId);
+      if (rec && rec.status === "EXPIRED") {
+        valid = false;
+        invalidationReason = "STALE_ASSESSMENT: bound preflight session expired.";
+        sentinelService.cancelAssessment(assessmentId, invalidationReason);
+      }
+    }
+
+    const latest = sentinelService.getAssessmentById(assessmentId) ?? assessment;
+    return res.type("application/json").send(
+      safeJsonStringify({
+        ok: true,
+        valid,
+        invalidationReason,
+        assessment: latest,
+        queueStats: sentinelService.getQueueStats(),
+      }),
+    );
+  });
+
+  app.post("/api/sentinel/assessment/:assessmentId/cancel", (req, res) => {
+    const assessmentId = String(req.params.assessmentId ?? "").trim();
+    const reason =
+      typeof (req.body as { reason?: unknown })?.reason === "string"
+        ? String((req.body as { reason: string }).reason).slice(0, 180)
+        : "Cancelled by client due to review close or parameter edit.";
+    const cancelled = sentinelService.cancelAssessment(assessmentId, reason);
+    return res.json({ ok: true, assessmentId, cancelled });
   });
 
   app.get("/api/sentinel/history", async (req, res) => {
@@ -2263,7 +2570,7 @@ export function createApp(options: CreateAppOptions = {}) {
     );
   });
 
-  // QA008-01 (P0): Strict Data Provenance & Anti-Poisoning in /api/sentinel/assess
+  // QA008-01 (P0) & QA009-02: Field-Level Data Provenance, Strict Server-Side Reconstruction & Anti-Poisoning
   app.post("/api/sentinel/assess", async (req, res) => {
     try {
       const body = req.body as Record<string, unknown>;
@@ -2293,51 +2600,162 @@ export function createApp(options: CreateAppOptions = {}) {
         typeof body.preflightId === "string" && body.preflightId.trim().length > 0
           ? body.preflightId.trim()
           : null;
-      const clientReviewState = (typeof body.reviewState === "string"
-        ? body.reviewState
-        : "READY_FOR_SIGNATURE") as ReviewState;
-      const clientEvalPassed = body.evaluationPassed !== false;
+      const clientInitiatorKeyHash =
+        typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
+          ? body.initiatorKeyHash.trim().toLowerCase()
+          : null;
+      const clientConnectedAuthority = parseRoleFromRequest(body.connectedAuthority, "READ_ONLY");
+      const clientRequiredAuthority =
+        typeof body.requiredAuthority === "string"
+          ? parseRoleFromRequest(body.requiredAuthority, requiredAuthorityForOperation(op))
+          : null;
 
-      // QA008-01: NEVER write client-reported rejection telemetry into trusted server store!
-      // Resolve provenance & authoritative values strictly server-side:
+      // QA009-02: Always derive requiredAuthority server-side from operation!
+      const effRequiredAuthority: AuthorityRole = requiredAuthorityForOperation(op);
+      const discrepancies: string[] = [];
+      if (clientRequiredAuthority && clientRequiredAuthority !== effRequiredAuthority) {
+        discrepancies.push(
+          `CLIENT_REQUIRED_AUTHORITY_MISMATCH: client=${clientRequiredAuthority} vs server=${effRequiredAuthority}`,
+        );
+      }
+
       let resolvedProvenance: DataProvenance = "CLIENT_DECLARED";
       let verifiedServerSide = false;
-      const discrepancies: string[] = [];
+      let financialStateVerified = false;
+      let financialStateSource: DataProvenance = "CLIENT_DECLARED";
+      let preflightVerified = false;
+      let preflightSessionStatus: string | null = null;
 
+      let effVaultAddress: string | null = null;
+      let effSettingsPolicyId: string | null = null;
+      let effSettingsAddress: string | null = null;
       let effReqAmt = clientReqAmt;
       let effRemMaob = clientRemMaob;
       let effInitMaob = clientInitMaob;
       let effCap = clientCap;
       let effEpoch = clientEpoch;
       let effSettingsPaused: boolean | null = clientSettingsPaused;
+      let effRecipient: string | null = clientRecipient;
+      let effInitiatorKeyHash: string = clientInitiatorKeyHash ?? "0".repeat(56);
+      let effConnectedAuthority: AuthorityRole = clientConnectedAuthority;
+      let effRequiredSigners: string[] = [];
       let effVaultUtxoRef: string | null = null;
       let effTxBodyHash: string | null = null;
       let effPreflightId: string | null = null;
-      let effReviewState: ReviewState = clientReviewState;
+      let effReviewState: ReviewState = "ADVISORY_ONLY";
       let effEvalKind: "PLUTUS_V3_REAL" | "OFFCHAIN_PREFLIGHT" = "OFFCHAIN_PREFLIGHT";
-      let effEvalPassed = false; // Never trust client-declared evaluationPassed without server proof!
+      let effEvalPassed = false;
       let effEvalMessage =
-        "Unverified client-declared advisory telemetry (not yet evaluated on-chain by server).";
+        "Unverified client-declared advisory telemetry (no Plutus preflight evaluated).";
       let effDataFetchedAtMs = Date.now();
+      let ledgerConfirmed = false;
+      let ledgerConfirmedTxHash: string | null = null;
+      let ledgerConfirmedBlockHash: string | null = null;
+      let ledgerConfirmedSlot: number | null = null;
 
-      // Path A: Client references a server-side preflightId -> verify strictly against preflightStore
+      let fieldProvenance: EvidenceProvenanceBreakdown["fieldProvenance"] = {
+        vaultPolicyId: "CLIENT_DECLARED",
+        vaultAddress: "UNVERIFIED",
+        settingsState: "CLIENT_DECLARED",
+        capitalLovelace: "CLIENT_DECLARED",
+        remainingMaobLovelace: "CLIENT_DECLARED",
+        authorizationEpoch: "CLIENT_DECLARED",
+        requestedAmountLovelace: "CLIENT_DECLARED",
+        recipientAddress: "CLIENT_DECLARED",
+        authorityRole: "CLIENT_DECLARED",
+        requiredSigners: "UNVERIFIED",
+        vaultUtxoRef: "UNVERIFIED",
+        txBodyHash: "UNVERIFIED",
+        preflightId: "UNVERIFIED",
+        evaluationStatus: "CLIENT_DECLARED",
+      };
+
+      // Path A: Client references a server-side preflightId -> reconstruct ALL fields strictly from preflightStore
       if (clientPreflightId) {
         const rec = preflightStore.getRecord(clientPreflightId);
-        if (
-          rec &&
-          rec.vaultPolicyId === vaultPolicyId &&
-          rec.operation === op &&
-          rec.status !== "EXPIRED"
-        ) {
+        if (!rec) {
+          resolvedProvenance = "UNVERIFIED";
+          financialStateSource = "UNVERIFIED";
+          discrepancies.push("UNVERIFIED_OR_UNKNOWN_PREFLIGHT_ID");
+          effPreflightId = null;
+          effEvalPassed = false;
+          effReviewState = "BLOCKED_BY_POLICY";
+          effEvalMessage =
+            "Client referenced unknown or evicted preflightId; downgraded to UNVERIFIED (not signable).";
+          fieldProvenance = {
+            ...fieldProvenance,
+            preflightId: "UNVERIFIED",
+            evaluationStatus: "UNVERIFIED",
+          };
+        } else if (rec.vaultPolicyId?.toLowerCase() !== vaultPolicyId || rec.operation !== op) {
+          resolvedProvenance = "UNVERIFIED";
+          financialStateSource = "UNVERIFIED";
+          discrepancies.push("PREFLIGHT_VAULT_OR_OPERATION_MISMATCH");
+          effPreflightId = null;
+          effEvalPassed = false;
+          effReviewState = "BLOCKED_BY_POLICY";
+          effEvalMessage =
+            "Preflight session belongs to a different vault or operation; downgraded to UNVERIFIED.";
+          fieldProvenance = {
+            ...fieldProvenance,
+            vaultPolicyId: "UNVERIFIED",
+            preflightId: "UNVERIFIED",
+            evaluationStatus: "UNVERIFIED",
+          };
+        } else if (rec.status !== "READY") {
+          // QA009-02: Expired, consumed, submitted, in-flight, unknown, confirmed, or rejected preflights
+          // can NEVER be presented as a fresh READY_FOR_SIGNATURE authorization!
+          preflightSessionStatus = rec.status;
+          resolvedProvenance = "UNVERIFIED";
+          financialStateSource = "UNVERIFIED";
+          effPreflightId = rec.preflightId;
+          effVaultAddress = rec.vaultAddress;
+          effSettingsPolicyId = rec.settingsPolicyId ?? null;
+          effSettingsAddress = rec.settingsAddress ?? null;
+          effVaultUtxoRef = rec.vaultUtxoRef;
+          effTxBodyHash = rec.inspection.txHash;
+          effRequiredSigners = [...rec.inspection.requiredSigners];
+          effEvalPassed = false;
+          effEvalKind = "OFFCHAIN_PREFLIGHT";
+          effReviewState = rec.status === "REJECTED" ? "BLOCKED_BY_POLICY" : "STALE_STATE";
+          discrepancies.push(`PREFLIGHT_NOT_READY_FOR_SIGNATURE:${rec.status}`);
+          effEvalMessage = `Preflight session ${rec.preflightId} is ${rec.status} and CANNOT be used as a new signing authorization.`;
+          if (rec.status === "CONFIRMED") {
+            ledgerConfirmed = true;
+            ledgerConfirmedTxHash = rec.submittedTxHash ?? rec.inspection.txHash;
+            ledgerConfirmedBlockHash = rec.confirmedBlockHash ?? null;
+            ledgerConfirmedSlot = rec.confirmedSlot ?? null;
+          }
+          fieldProvenance = {
+            ...fieldProvenance,
+            vaultPolicyId: "VERIFIED_PREFLIGHT",
+            vaultAddress: rec.vaultAddress ? "VERIFIED_PREFLIGHT" : "UNVERIFIED",
+            vaultUtxoRef: rec.vaultUtxoRef ? "VERIFIED_PREFLIGHT" : "UNVERIFIED",
+            txBodyHash: "VERIFIED_PREFLIGHT",
+            preflightId: "UNVERIFIED",
+            requiredSigners: "VERIFIED_PREFLIGHT",
+            evaluationStatus: "UNVERIFIED",
+          };
+        } else {
+          // Verified active READY preflight session -> reconstruct every field strictly server-side
+          preflightVerified = true;
+          preflightSessionStatus = rec.status;
+          financialStateVerified = true;
+          financialStateSource = primaryProvenance;
           resolvedProvenance = "VERIFIED_PREFLIGHT";
           verifiedServerSide = true;
           effPreflightId = rec.preflightId;
+          effVaultAddress = rec.vaultAddress;
+          effSettingsPolicyId = rec.settingsPolicyId ?? null;
+          effSettingsAddress = rec.settingsAddress ?? null;
           effVaultUtxoRef = rec.vaultUtxoRef;
           effTxBodyHash = rec.inspection.txHash;
+          effRequiredSigners = [...rec.inspection.requiredSigners];
           effEvalKind = "PLUTUS_V3_REAL";
           effEvalPassed = true;
           effReviewState = "READY_FOR_SIGNATURE";
-          effEvalMessage = "Verified against live server-side PreflightSessionStore record.";
+          effEvalMessage =
+            "Verified against active READY server-side PreflightSessionStore record (Plutus V3 evaluated; CIP-30 witness signature still pending).";
           effDataFetchedAtMs = rec.createdAtMs;
 
           if (rec.amountLovelace) {
@@ -2349,7 +2767,7 @@ export function createApp(options: CreateAppOptions = {}) {
           }
           if (rec.remainingMaobLovelace) {
             const srvRem = BigInt(rec.remainingMaobLovelace);
-            if (clientRemMaob !== srvRem) {
+            if (clientRemMaob > 0n && clientRemMaob !== srvRem) {
               discrepancies.push(`CLIENT_MAOB_MISMATCH: client=${clientRemMaob} vs preflight=${srvRem}`);
             }
             effRemMaob = srvRem;
@@ -2357,49 +2775,126 @@ export function createApp(options: CreateAppOptions = {}) {
           if (rec.initialMaobLovelace) effInitMaob = BigInt(rec.initialMaobLovelace);
           if (rec.vaultCapitalLovelace) {
             const srvCap = BigInt(rec.vaultCapitalLovelace);
-            if (clientCap !== srvCap) {
+            if (clientCap > 0n && clientCap !== srvCap) {
               discrepancies.push(`CLIENT_CAPITAL_MISMATCH: client=${clientCap} vs preflight=${srvCap}`);
             }
             effCap = srvCap;
           }
           if (rec.authorizationEpoch) {
-            if (clientEpoch !== rec.authorizationEpoch) {
+            if (clientEpoch && clientEpoch !== rec.authorizationEpoch) {
               discrepancies.push(`CLIENT_EPOCH_MISMATCH: client=${clientEpoch} vs preflight=${rec.authorizationEpoch}`);
             }
             effEpoch = rec.authorizationEpoch;
           }
           if (typeof rec.settingsPausedAtReview === "boolean") {
+            if (
+              typeof clientSettingsPaused === "boolean" &&
+              clientSettingsPaused !== rec.settingsPausedAtReview
+            ) {
+              discrepancies.push(
+                `CLIENT_SETTINGS_PAUSED_MISMATCH: client=${clientSettingsPaused} vs preflight=${rec.settingsPausedAtReview}`,
+              );
+            }
             effSettingsPaused = rec.settingsPausedAtReview;
           }
-        } else {
-          resolvedProvenance = "UNVERIFIED";
-          discrepancies.push("UNVERIFIED_OR_UNKNOWN_PREFLIGHT_ID");
-          effPreflightId = null;
-          effEvalPassed = false;
-          effEvalMessage =
-            "Client referenced unknown, expired, or mismatched preflightId; downgraded to UNVERIFIED.";
+          // QA009-02: Reconstruct recipient strictly from verified preflight!
+          if (rec.recipientAddress !== undefined && rec.recipientAddress !== null) {
+            if (
+              clientRecipient &&
+              clientRecipient.trim() !== rec.recipientAddress.trim()
+            ) {
+              discrepancies.push(
+                `CLIENT_RECIPIENT_MISMATCH: client=${clientRecipient} vs preflight=${rec.recipientAddress}`,
+              );
+            }
+            effRecipient = rec.recipientAddress;
+          }
+          // QA009-02: Reconstruct initiator/role from verified preflight + vault roles (never trust spoofed role!)
+          if (rec.walletAccountKeyHash) {
+            if (
+              clientInitiatorKeyHash &&
+              clientInitiatorKeyHash !== rec.walletAccountKeyHash.toLowerCase()
+            ) {
+              discrepancies.push(
+                `CLIENT_INITIATOR_MISMATCH: client=${clientInitiatorKeyHash} vs preflight=${rec.walletAccountKeyHash}`,
+              );
+            }
+            effInitiatorKeyHash = rec.walletAccountKeyHash.toLowerCase();
+          }
+          const derivedRole = rec.vaultRoles
+            ? deriveRoleFromKeyHash(effInitiatorKeyHash, rec.vaultRoles)
+            : rec.requiredAuthority ?? effRequiredAuthority;
+          if (
+            typeof body.connectedAuthority === "string" &&
+            clientConnectedAuthority !== derivedRole
+          ) {
+            discrepancies.push(
+              `CLIENT_AUTHORITY_MISMATCH: client=${clientConnectedAuthority} vs derived=${derivedRole}`,
+            );
+          }
+          effConnectedAuthority = derivedRole;
+
+          fieldProvenance = {
+            vaultPolicyId: "VERIFIED_PREFLIGHT",
+            vaultAddress: "VERIFIED_PREFLIGHT",
+            settingsState: primaryProvenance,
+            capitalLovelace: primaryProvenance,
+            remainingMaobLovelace: primaryProvenance,
+            authorizationEpoch: primaryProvenance,
+            requestedAmountLovelace: "VERIFIED_PREFLIGHT",
+            recipientAddress: rec.recipientAddress ? "VERIFIED_PREFLIGHT" : "CLIENT_DECLARED",
+            // Declaring a PKH does NOT prove cryptographic signing control until CIP-30 witness verification
+            authorityRole: "CLIENT_DECLARED",
+            requiredSigners: "VERIFIED_PREFLIGHT",
+            vaultUtxoRef: primaryProvenance,
+            txBodyHash: "VERIFIED_PREFLIGHT",
+            preflightId: "VERIFIED_PREFLIGHT",
+            evaluationStatus: "VERIFIED_PREFLIGHT",
+          };
         }
       } else if (body.verifyOnChain === true) {
-        // Path B: Explicit server-side on-chain verification against live ledger & manifest
+        // Path B: Server-side on-chain financial state verification (NO Plutus preflight constructed!)
+        const suppliedManifest = body.vaultManifest as VaultDeploymentManifest | undefined;
         const targetVaultManifest =
-          (body.vaultManifest as VaultDeploymentManifest | undefined) ??
+          suppliedManifest ??
           (vaultPolicyId === DEMO_MANIFEST.policyId ? DEMO_MANIFEST : undefined);
         const targetSettingsManifest =
           (body.settingsManifest as SettingsManifest | undefined) ?? SETTINGS_MANIFEST;
 
         if (!targetVaultManifest) {
           resolvedProvenance = "UNVERIFIED";
+          financialStateSource = "UNVERIFIED";
           discrepancies.push("MISSING_VERIFIABLE_VAULT_MANIFEST");
+          effReviewState = "BLOCKED_BY_POLICY";
+        } else if (targetVaultManifest.policyId?.toLowerCase() !== vaultPolicyId) {
+          // QA009-02: Detect manifest belonging to a DIFFERENT vault than requested vaultPolicyId!
+          resolvedProvenance = "UNVERIFIED";
+          financialStateSource = "UNVERIFIED";
+          discrepancies.push(
+            `VAULT_POLICY_MANIFEST_MISMATCH: requested=${vaultPolicyId} vs manifest=${targetVaultManifest.policyId}`,
+          );
+          effReviewState = "BLOCKED_BY_POLICY";
+          effEvalPassed = false;
+          effEvalMessage =
+            "Supplied vault manifest policyId does not match requested vaultPolicyId; downgraded to UNVERIFIED.";
         } else {
           try {
             const inspected = await inspectVaultAndSettings(targetVaultManifest, targetSettingsManifest);
             const checks = inspected.demoVault.manifestVerification.checks;
-            if (!checks.derivedPolicyMatches || !checks.derivedAddressMatches) {
+            if (
+              !checks.derivedPolicyMatches ||
+              !checks.derivedAddressMatches ||
+              inspected.demoVault.policyId.toLowerCase() !== vaultPolicyId
+            ) {
               resolvedProvenance = "UNVERIFIED";
+              financialStateSource = "UNVERIFIED";
               discrepancies.push("MANIFEST_CRYPTOGRAPHIC_DERIVATION_FAILED");
+              effReviewState = "BLOCKED_BY_POLICY";
             } else if (!inspected.demoVault.active) {
               resolvedProvenance = "UNVERIFIED";
+              financialStateSource = "UNVERIFIED";
               discrepancies.push("VAULT_INACTIVE_OR_CLOSED_ON_CHAIN");
+              effReviewState = "STALE_STATE";
             } else {
               const liveCap = BigInt(inspected.demoVault.capitalLovelace);
               const liveRem = BigInt(inspected.demoVault.remainingBudgetLovelace);
@@ -2416,59 +2911,112 @@ export function createApp(options: CreateAppOptions = {}) {
               if (clientEpoch && clientEpoch !== liveEpoch) {
                 discrepancies.push(`SPOOFED_EPOCH: client=${clientEpoch} vs onChain=${liveEpoch}`);
               }
-              if (typeof clientSettingsPaused === "boolean" && livePaused !== null && clientSettingsPaused !== livePaused) {
-                discrepancies.push(`SPOOFED_SETTINGS_PAUSED: client=${clientSettingsPaused} vs onChain=${livePaused}`);
+              if (
+                typeof clientSettingsPaused === "boolean" &&
+                livePaused !== null &&
+                clientSettingsPaused !== livePaused
+              ) {
+                discrepancies.push(
+                  `SPOOFED_SETTINGS_PAUSED: client=${clientSettingsPaused} vs onChain=${livePaused}`,
+                );
               }
 
+              // Derive apparent role against verified vault roles; NEVER assume cryptographic control from PKH!
+              const derivedRole = clientInitiatorKeyHash
+                ? deriveRoleFromKeyHash(
+                    clientInitiatorKeyHash,
+                    inspected.demoVault.roles,
+                    inspected.settings.authKeyHash,
+                  )
+                : "READ_ONLY";
+              if (
+                typeof body.connectedAuthority === "string" &&
+                clientInitiatorKeyHash &&
+                clientConnectedAuthority !== derivedRole
+              ) {
+                discrepancies.push(
+                  `CLIENT_AUTHORITY_MISMATCH: client=${clientConnectedAuthority} vs manifestDerived=${derivedRole}`,
+                );
+                effConnectedAuthority = derivedRole;
+              } else if (clientInitiatorKeyHash) {
+                effConnectedAuthority = derivedRole;
+              }
+
+              effVaultAddress = inspected.demoVault.vaultAddress;
+              effSettingsPolicyId = inspected.settings.policyId;
+              effSettingsAddress = inspected.settings.scriptAddress;
               effCap = liveCap;
               effRemMaob = liveRem;
               effInitMaob = liveInit;
               effEpoch = liveEpoch;
               effSettingsPaused = livePaused;
               effVaultUtxoRef = inspected.demoVault.utxoRef;
-              resolvedProvenance = primaryProvenance; // ON_CHAIN_CONFIRMED or DEVNET_CONFIRMED
+              financialStateVerified = true;
+              financialStateSource = primaryProvenance;
+              resolvedProvenance = primaryProvenance;
               verifiedServerSide = true;
               effDataFetchedAtMs = Date.now();
+
+              // QA009-02: A read-only on-chain query is NEVER a Plutus evaluation or READY_FOR_SIGNATURE!
+              effEvalKind = "OFFCHAIN_PREFLIGHT";
+              effEvalPassed = false;
               if (op === "spend" && livePaused === true) {
                 effReviewState = "PROTOCOL_PAUSED";
-                effEvalPassed = false;
-                effEvalMessage = "Server-verified live Settings is PAUSED.";
+                effEvalMessage =
+                  "Server-verified live Settings is PAUSED (read-only on-chain check; no Plutus preflight constructed).";
               } else if (op === "spend" && effReqAmt > liveRem) {
                 effReviewState = "INSUFFICIENT_BUDGET";
-                effEvalPassed = false;
-                effEvalMessage = "Server-verified live remaining MAOB is insufficient for requested spend.";
+                effEvalMessage =
+                  "Server-verified live remaining MAOB is insufficient for requested spend (read-only on-chain check).";
               } else {
-                effReviewState = "READY_FOR_SIGNATURE";
-                effEvalPassed = true;
-                effEvalMessage = "Verified server-side against live vault datum and Settings UTxO.";
+                effReviewState = "ADVISORY_ONLY";
+                effEvalMessage =
+                  "Verified on-chain financial state (read-only). Transaction intent is CLIENT_DECLARED; no Plutus V3 preflight has been built or evaluated (NOT ready for signature).";
               }
+
+              fieldProvenance = {
+                vaultPolicyId: primaryProvenance,
+                vaultAddress: primaryProvenance,
+                settingsState: primaryProvenance,
+                capitalLovelace: primaryProvenance,
+                remainingMaobLovelace: primaryProvenance,
+                authorizationEpoch: primaryProvenance,
+                requestedAmountLovelace: "CLIENT_DECLARED",
+                recipientAddress: "CLIENT_DECLARED",
+                authorityRole: "CLIENT_DECLARED",
+                requiredSigners: "UNVERIFIED",
+                vaultUtxoRef: primaryProvenance,
+                txBodyHash: "UNVERIFIED",
+                preflightId: "UNVERIFIED",
+                evaluationStatus: "UNVERIFIED",
+              };
             }
           } catch {
             resolvedProvenance = "INSUFFICIENT_DATA";
+            financialStateSource = "INSUFFICIENT_DATA";
             discrepancies.push("ON_CHAIN_VERIFICATION_UNAVAILABLE");
+            effReviewState = "PROVIDER_UNAVAILABLE";
           }
         }
       } else {
-        // Path C: Client-declared advisory request without server preflight/chain proof
+        // Path C: Pure client-declared advisory request without server preflight or chain proof
         resolvedProvenance =
           body.evaluationKind === "PLUTUS_V3_REAL" ? "UNVERIFIED" : "CLIENT_DECLARED";
+        financialStateSource = resolvedProvenance;
         if (body.evaluationKind === "PLUTUS_V3_REAL") {
           discrepancies.push("UNVERIFIED_PLUTUS_EVALUATION_CLAIM");
         }
-        // Only treat evaluationPassed as false when client admits failure or omits server verification;
-        // for advisory scoring on client-declared input, preserve policy boundary checks from client numbers
-        // while keeping provenance strictly CLIENT_DECLARED and verifiedServerSide=false.
-        effEvalPassed =
-          clientEvalPassed &&
-          !(op === "spend" && effSettingsPaused === true) &&
-          !(op === "spend" && effReqAmt > effRemMaob);
+        effEvalKind = "OFFCHAIN_PREFLIGHT";
+        effEvalPassed = false;
         if (op === "spend" && effReqAmt > effRemMaob) {
           effReviewState = "INSUFFICIENT_BUDGET";
         } else if (op === "spend" && effSettingsPaused === true) {
           effReviewState = "PROTOCOL_PAUSED";
+        } else {
+          effReviewState = "ADVISORY_ONLY";
         }
         effEvalMessage =
-          "Advisory assessment over CLIENT_DECLARED inputs (not verified against live chain or preflight session).";
+          "Advisory assessment over CLIENT_DECLARED inputs (not verified against live chain or preflight session; NOT ready for signature).";
       }
 
       if (discrepancies.length > 0) {
@@ -2479,46 +3027,92 @@ export function createApp(options: CreateAppOptions = {}) {
         });
       }
 
-      const assessment: RiskAssessmentResult = await sentinelService.assess(
-        {
-          requestId: effPreflightId ?? `assess_${Date.now()}`,
+      const provenanceBreakdown: EvidenceProvenanceBreakdown = {
+        verifiedOnChainFinancialState: {
+          verified: financialStateVerified,
+          source: financialStateSource,
           vaultPolicyId,
+          vaultAddress: effVaultAddress,
+          settingsPolicyId: effSettingsPolicyId,
+          settingsAddress: effSettingsAddress,
+          utxoRef: effVaultUtxoRef,
+          capitalLovelace: effCap.toString(),
+          remainingMaobLovelace: effRemMaob.toString(),
           authorizationEpoch: effEpoch,
-          operation: op as "spend" | "deposit" | "renew_budget" | "recover",
-          requestedAmountLovelace: effReqAmt,
-          remainingMaobLovelace: effRemMaob,
-          initialMaobLovelace: effInitMaob,
-          vaultCapitalLovelace: effCap,
-          recipientAddress: clientRecipient,
-          initiatorKeyHash:
-            typeof body.initiatorKeyHash === "string" && HEX56_RE.test(body.initiatorKeyHash.trim())
-              ? body.initiatorKeyHash.trim().toLowerCase()
-              : DEMO_MANIFEST.roles.operatorKeyHash,
-          connectedAuthority: parseRoleFromRequest(body.connectedAuthority, "READ_ONLY"),
-          requiredAuthority: parseRoleFromRequest(body.requiredAuthority, "OPERATOR"),
           settingsPaused: effSettingsPaused,
-          vaultUtxoRef: effVaultUtxoRef,
-          txBodyHash: effTxBodyHash,
-          preflightId: effPreflightId,
-          reviewState: effReviewState,
-          evaluationKind: effEvalKind,
-          evaluationPassed: effEvalPassed,
-          evaluationMessage: effEvalMessage,
-          requestedAtMs: Date.now(),
-          dataFetchedAtMs: effDataFetchedAtMs,
-          network: ACTIVE_NETWORK,
-          primarySource: resolvedProvenance,
-          staleUtxoDetected: Boolean(body.staleUtxoDetected),
-          networkMismatchDetected: Boolean(body.networkMismatchDetected),
-          providerInconsistent: Boolean(body.providerInconsistent) || discrepancies.length > 0,
-          history: [],
-          rejectedAttempts: [],
-          untrustedMemo: typeof body.untrustedMemo === "string" ? body.untrustedMemo : undefined,
-          verifiedServerSide,
-          clientDeclaredDiscrepancies: discrepancies,
         },
-        { skipAi: Boolean(body.skipAi) },
-      );
+        clientDeclaredTransactionIntent: {
+          source: preflightVerified ? "VERIFIED_PREFLIGHT" : "CLIENT_DECLARED",
+          operation: op,
+          requestedAmountLovelace: effReqAmt.toString(),
+          recipientAddress: effRecipient,
+          declaredInitiatorKeyHash: clientInitiatorKeyHash,
+          declaredAuthority: effConnectedAuthority,
+          cryptographicControlVerified: false,
+        },
+        verifiedTransactionPreflight: {
+          verified: preflightVerified,
+          preflightId: effPreflightId,
+          sessionStatus: preflightSessionStatus,
+          txBodyHash: effTxBodyHash,
+          requiredSigners: effRequiredSigners,
+          evaluationKind: preflightVerified ? "PLUTUS_V3_REAL" : "NONE",
+          evaluationPassed: preflightVerified && effEvalPassed,
+        },
+        verifiedWitnessAuthorization: {
+          verified: false,
+          verifiedSignerKeyHashes: [],
+          note: "Payment key hash declaration never proves cryptographic control; witness signatures are verified strictly in /api/tx/submit via BuiltTx.addWitnesses().",
+        },
+        ledgerConfirmedTransaction: {
+          confirmed: ledgerConfirmed,
+          txHash: ledgerConfirmedTxHash,
+          blockHash: ledgerConfirmedBlockHash,
+          slot: ledgerConfirmedSlot,
+        },
+        fieldProvenance,
+      };
+
+      const assessInput = {
+        requestId: effPreflightId ?? `assess_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+        vaultPolicyId,
+        authorizationEpoch: effEpoch,
+        operation: op as "spend" | "deposit" | "renew_budget" | "recover",
+        requestedAmountLovelace: effReqAmt,
+        remainingMaobLovelace: effRemMaob,
+        initialMaobLovelace: effInitMaob,
+        vaultCapitalLovelace: effCap,
+        recipientAddress: effRecipient,
+        initiatorKeyHash: effInitiatorKeyHash,
+        connectedAuthority: effConnectedAuthority,
+        requiredAuthority: effRequiredAuthority,
+        settingsPaused: effSettingsPaused,
+        vaultUtxoRef: effVaultUtxoRef,
+        txBodyHash: effTxBodyHash,
+        preflightId: effPreflightId,
+        reviewState: effReviewState,
+        evaluationKind: effEvalKind,
+        evaluationPassed: effEvalPassed,
+        evaluationMessage: effEvalMessage,
+        requestedAtMs: Date.now(),
+        dataFetchedAtMs: effDataFetchedAtMs,
+        network: ACTIVE_NETWORK,
+        primarySource: resolvedProvenance,
+        staleUtxoDetected: Boolean(body.staleUtxoDetected),
+        networkMismatchDetected: Boolean(body.networkMismatchDetected),
+        providerInconsistent: Boolean(body.providerInconsistent) || discrepancies.length > 0,
+        history: [],
+        rejectedAttempts: [],
+        untrustedMemo: typeof body.untrustedMemo === "string" ? body.untrustedMemo : undefined,
+        verifiedServerSide,
+        clientDeclaredDiscrepancies: discrepancies,
+        provenanceBreakdown,
+      };
+
+      const assessment: RiskAssessmentResult =
+        body.asyncAi === true
+          ? sentinelService.assessAsync(assessInput, { skipAi: Boolean(body.skipAi) }).assessment
+          : await sentinelService.assess(assessInput, { skipAi: Boolean(body.skipAi) });
 
       return res.type("application/json").send(safeJsonStringify({ ok: true, assessment }));
     } catch (err) {
@@ -2576,12 +3170,14 @@ export function createApp(options: CreateAppOptions = {}) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { app } = createApp();
+  const { app, sentinelService } = createApp();
   app.listen(PORT, "127.0.0.1", () => {
     const net = (process.env.CARDANO_NETWORK ?? "preprod").trim().toLowerCase();
     const prov = (process.env.CARDANO_PROVIDER ?? "koios").trim().toLowerCase();
     console.log(
       `[AI Financial Firewall BFF] listening on http://127.0.0.1:${PORT} (network=${net}, provider=${prov})`,
     );
+    // Non-blocking warm-up of local llama.cpp KV cache (QA009-03/04)
+    void sentinelService.warmUp();
   });
 }

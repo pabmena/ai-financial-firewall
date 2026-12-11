@@ -25,11 +25,14 @@ import type {
   WalletSession,
 } from "./domain/types";
 import {
+  cancelSentinelAssessment,
   fetchLiveVaults,
   fetchManifestsAndAudit,
   fetchNetworkStatus,
   inspectCustomVault,
+  pollSentinelAssessment,
   queryTxStatus,
+  reconcileTxSession,
   reconcileWalletUtxos,
   submitWitnessSet,
 } from "./services/api";
@@ -227,6 +230,16 @@ export const App: React.FC = () => {
   }
 
   function handleOpenReview(review: TransactionReviewPayload) {
+    // Cancel any previous pending async AI assessment if switching reviews (QA009-03)
+    if (
+      reviewPayload?.riskAssessment?.aiStatus === "AI_PENDING" &&
+      reviewPayload.riskAssessment.requestId !== review.riskAssessment?.requestId
+    ) {
+      void cancelSentinelAssessment(
+        reviewPayload.riskAssessment.requestId,
+        "Superseded by new Transaction Review session.",
+      ).catch(() => {});
+    }
     setReviewPayload(review);
     if (review.riskAssessment) {
       setLatestRiskAssessment(review.riskAssessment);
@@ -241,6 +254,138 @@ export const App: React.FC = () => {
       ...prev.slice(0, 19),
     ]);
   }
+
+  function handleCloseReview() {
+    if (reviewPayload?.riskAssessment?.aiStatus === "AI_PENDING") {
+      void cancelSentinelAssessment(
+        reviewPayload.riskAssessment.requestId,
+        "Review modal closed by user before async AI completion.",
+      ).catch(() => {});
+    }
+    setReviewPayload(null);
+  }
+
+  // QA009-03: Bounded async polling for Layer B AI contextual analysis bound to reviewPayload
+  useEffect(() => {
+    const risk = reviewPayload?.riskAssessment;
+    if (!reviewPayload || !risk || risk.aiStatus !== "AI_PENDING") return;
+
+    const assessmentId = risk.requestId;
+    const expectedFingerprint = risk.binding.inputFingerprint;
+    const expectedUtxo = liveData?.demoVault.utxoRef ?? reviewPayload.vaultUtxoRef ?? null;
+    let cancelled = false;
+    let attempts = 0;
+
+    const tick = async () => {
+      if (cancelled || attempts >= 35) return;
+      attempts += 1;
+      try {
+        const res = await pollSentinelAssessment(assessmentId, {
+          expectedFingerprint,
+          vaultUtxoRef: expectedUtxo,
+        });
+        if (cancelled) return;
+
+        // Discard obsolete result if modal switched or parameters diverged
+        setReviewPayload((prev) => {
+          if (!prev || prev.riskAssessment?.requestId !== assessmentId) return prev;
+          if (
+            !res.valid ||
+            res.assessment.binding.inputFingerprint !== prev.riskAssessment.binding.inputFingerprint
+          ) {
+            const staleAssessment: RiskAssessmentResult = {
+              ...res.assessment,
+              aiStatus: "STALE_ASSESSMENT",
+              binding: { ...res.assessment.binding, stale: true },
+              aiAssessment: {
+                ...res.assessment.aiAssessment,
+                status: "STALE_ASSESSMENT",
+                degradedReason:
+                  res.invalidationReason ??
+                  "STALE_ASSESSMENT: transaction parameters or vault UTxO changed.",
+              },
+            };
+            setLatestRiskAssessment(staleAssessment);
+            return { ...prev, riskAssessment: staleAssessment };
+          }
+          if (res.assessment.aiStatus !== "AI_PENDING") {
+            setLatestRiskAssessment(res.assessment);
+            return { ...prev, riskAssessment: res.assessment };
+          }
+          return prev;
+        });
+
+        if (!res.valid || res.assessment.aiStatus !== "AI_PENDING") {
+          return;
+        }
+      } catch {
+        // Keep modal responsive on transient poll error
+      }
+      if (!cancelled && attempts < 35) {
+        timer = window.setTimeout(() => void tick(), 800);
+      }
+    };
+
+    let timer = window.setTimeout(() => void tick(), 500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    reviewPayload?.riskAssessment?.requestId,
+    reviewPayload?.riskAssessment?.aiStatus,
+    reviewPayload?.riskAssessment?.binding.inputFingerprint,
+    liveData?.demoVault.utxoRef,
+  ]);
+
+  // QA009-03: Invalidate open Transaction Review assessment immediately if live vault UTxO,
+  // epoch, MAOB, or Settings pause state changes while modal is open!
+  useEffect(() => {
+    if (!reviewPayload?.riskAssessment || !liveData?.demoVault) return;
+    const risk = reviewPayload.riskAssessment;
+    if (risk.aiStatus === "STALE_ASSESSMENT") return;
+    const trackedUtxo = risk.binding.vaultUtxoRef ?? reviewPayload.vaultUtxoRef ?? null;
+    const utxoChanged =
+      Boolean(trackedUtxo) &&
+      Boolean(liveData.demoVault.utxoRef) &&
+      trackedUtxo !== liveData.demoVault.utxoRef;
+    const epochChanged = risk.binding.authorizationEpoch !== liveData.demoVault.authorizationEpoch;
+    const maobChanged =
+      reviewPayload.operation !== "create_vault" &&
+      reviewPayload.maobBeforeLovelace !== liveData.demoVault.remainingBudgetLovelace;
+    const pauseChanged =
+      (reviewPayload.protocolStatus === "PAUSED" && liveData.settings.paused === false) ||
+      (reviewPayload.protocolStatus === "OPERATIONAL" && liveData.settings.paused === true);
+
+    if (utxoChanged || epochChanged || maobChanged || pauseChanged) {
+      const reason =
+        "STALE_ASSESSMENT: live vault UTxO, epoch, or Settings pause state changed while review was open.";
+      void cancelSentinelAssessment(risk.requestId, reason).catch(() => {});
+      setReviewPayload((prev) => {
+        if (!prev?.riskAssessment || prev.riskAssessment.requestId !== risk.requestId) return prev;
+        return {
+          ...prev,
+          reviewState: "STALE_STATE",
+          rejectionReason: reason,
+          riskAssessment: {
+            ...prev.riskAssessment,
+            aiStatus: "STALE_ASSESSMENT",
+            binding: { ...prev.riskAssessment.binding, stale: true },
+            aiAssessment: {
+              ...prev.riskAssessment.aiAssessment,
+              status: "STALE_ASSESSMENT",
+              degradedReason: reason,
+            },
+          },
+        };
+      });
+    }
+  }, [
+    liveData?.demoVault.utxoRef,
+    liveData?.demoVault.remainingBudgetLovelace,
+    liveData?.demoVault.authorizationEpoch,
+    liveData?.settings.paused,
+  ]);
 
   /**
    * Hardened CIP-30 Witness Set Signing & Server-Verified Submission (QA007-01, QA007-02, QA007-05, QA007-06).
@@ -447,6 +592,8 @@ export const App: React.FC = () => {
 
   async function handleReconcileRecord(record: LifecycleRecord) {
     if (!record.txHash) return;
+    // Sync server-side PreflightSessionStore lock lifecycle (QA009-01)
+    await reconcileTxSession({ txHash: record.txHash }).catch(() => {});
     const outcome = await lifecycleGuard.current.reconcileUnknownTx(
       record.txHash,
       record.vaultUtxoRef,
@@ -588,7 +735,7 @@ export const App: React.FC = () => {
 
       <TransactionReviewModal
         review={reviewPayload}
-        onClose={() => setReviewPayload(null)}
+        onClose={handleCloseReview}
         onConfirmSign={() => void handleConfirmSign()}
         isSigning={isSigning}
       />
