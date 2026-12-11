@@ -1,5 +1,5 @@
 import React from "react";
-import { CheckCircle2, Clock, Layers, Shield, Target, Users } from "lucide-react";
+import { CheckCircle2, Clock, DollarSign, Layers, Shield, Target, Users } from "lucide-react";
 
 export const AboutView: React.FC = () => {
   return (
@@ -12,7 +12,7 @@ export const AboutView: React.FC = () => {
             both.
           </p>
         </div>
-        <span className="badge badge-info">Cardano DevX Hackathon 2026 · Testnet MVP</span>
+        <span className="badge badge-info">Cardano DevX Hackathon 2026 · Release Candidate MVP</span>
       </div>
 
       <div className="grid-2">
@@ -38,28 +38,109 @@ export const AboutView: React.FC = () => {
         <article className="card">
           <h3 className="card-title">
             <Users size={18} aria-hidden="true" />
-            Target Audiences
+            Target Segments
           </h3>
           <ul style={{ margin: 0, paddingLeft: 20, display: "grid", gap: 6, color: "var(--text-secondary)" }}>
             <li>
-              <strong>DAO Treasuries:</strong> Bound operational grants and recurring payouts
-              without exposing full protocol reserves.
+              <strong>Cardano DeFi Protocols:</strong> Bound operational liquidity, incentives, and
+              automated keeper wallets without exposing full protocol reserves.
             </li>
             <li>
-              <strong>Fintech Companies:</strong> Separate daily disbursement operators from
-              budget-renewal governance and cold recovery custody.
+              <strong>DAOs:</strong> Enforce epoch-scoped disbursement limits for working groups and
+              grants under verifiable on-chain governance.
             </li>
             <li>
-              <strong>AI Agents with Spending Capabilities:</strong> Give autonomous agents bounded
-              on-chain budgets enforced deterministically even if prompts or models are hijacked.
-            </li>
-            <li>
-              <strong>Web3 Enterprise Operations &amp; Automated Financial Workflows:</strong> Enforce
-              verifiable outflow caps and auditable reconciliation trails.
+              <strong>Web3 Treasury Teams &amp; Agentic AI Workflows:</strong> Give operators and
+              autonomous agents bounded on-chain budgets enforced deterministically even if prompts
+              or models are compromised.
             </li>
           </ul>
         </article>
       </div>
+
+      {/* Business Model V1.0 — Commercial Hypothesis */}
+      <section className="card" data-testid="business-model-v1-card">
+        <div className="section-header" style={{ marginBottom: 12 }}>
+          <div>
+            <h3 className="card-title" style={{ margin: 0 }}>
+              <DollarSign size={18} aria-hidden="true" />
+              Business Model V1.0 — Non-Custodial SaaS Control Plane
+            </h3>
+            <p className="section-desc" style={{ marginTop: 2 }}>
+              Commercial hypothesis for the Business Phase pitch (no realized revenue or live
+              billing claimed). Strictly non-custodial with zero mandatory percentage fees on funds.
+            </p>
+          </div>
+          <span className="badge badge-warn">Commercial Hypothesis</span>
+        </div>
+
+        <div className="grid-4" style={{ marginBottom: 14 }}>
+          <div className="kpi-card">
+            <div className="kpi-label">Blended ARPA</div>
+            <div className="kpi-value">USD 194/mo</div>
+            <div className="kpi-sub">70% Team · 25% Pro · 5% Ent</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label">Contribution Margin</div>
+            <div className="kpi-value">75.5%</div>
+            <div className="kpi-sub">$146.50 contrib · $47.50 avg var</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label">Break-Even</div>
+            <div className="kpi-value">21 Orgs</div>
+            <div className="kpi-sub">At $3,000/mo fixed cost assumption</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label">40-Org Scenario</div>
+            <div className="kpi-value">$7,760 MRR</div>
+            <div className="kpi-sub">$93,120 ARR · $2,860/mo op result</div>
+          </div>
+        </div>
+
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Tier (Proposed)</th>
+                <th>Monthly Price</th>
+                <th>Hypothetical Mix</th>
+                <th>Est. Variable Cost</th>
+                <th>Scope &amp; Future Roadmap Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Team</strong></td>
+                <td className="mono">USD 99/mo</td>
+                <td className="mono">70%</td>
+                <td className="mono">USD 25/mo</td>
+                <td>Early-stage DAOs &amp; protocol teams; policy console &amp; local/advisory Sentinel</td>
+              </tr>
+              <tr>
+                <td><strong>Professional</strong></td>
+                <td className="mono">USD 299/mo</td>
+                <td className="mono">25%</td>
+                <td className="mono">USD 70/mo</td>
+                <td>Multi-vault treasury monitoring, alert webhooks &amp; audit exports (commercial roadmap)</td>
+              </tr>
+              <tr>
+                <td><strong>Enterprise</strong></td>
+                <td className="mono">from USD 999/mo</td>
+                <td className="mono">5%</td>
+                <td className="mono">USD 250/mo</td>
+                <td>High-TVL protocols, dedicated deployment support &amp; custom SLA (commercial roadmap)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p className="section-desc" style={{ marginTop: 10, marginBottom: 0 }}>
+          <strong>Ecosystem Context:</strong> Aligned with institutional infrastructure gaps
+          highlighted by the <em>AlphaGrowth — Cardano DeFi Ecosystem Audit</em> (September 2026,
+          Cardano PRIME initiative): programmable treasury controls, AI &amp; agentic DeFi
+          guardrails, and runtime threat detection.
+        </p>
+      </section>
 
       <div className="grid-3">
         <article className="card">
@@ -72,7 +153,7 @@ export const AboutView: React.FC = () => {
             <li>Manipulated frontend, backend, or direct script interaction bypassing UI rules.</li>
             <li>Operator attempting self-renewal of budget or unauthorized recovery redirection.</li>
             <li>Deposit-based budget replenishment bypass attempts (blocked by INV04).</li>
-            <li>Unavailable or compromised AI risk layer (protocol remains deterministic).</li>
+            <li>Unavailable or prompt-injected AI risk layer (protocol remains deterministic).</li>
           </ul>
         </article>
 
@@ -91,9 +172,9 @@ export const AboutView: React.FC = () => {
               <code>Settings</code> pause/unpause circuit breaker.
             </li>
             <li>
-              <strong>Quality Engineering:</strong> 46 own Aiken unit &amp; adversarial tests, Yaci
-              DevKit E2E regression, 28 audited Preprod transactions with 0 lovelace discrepancy,
-              and Playwright visual/accessibility certification.
+              <strong>Quality Engineering:</strong> 58 Aiken tests (46 deterministic + 12 PBT
+              properties × 1,000 iterations), 5/5 killed security mutants, 28 audited Preprod txs
+              with 0 lovelace discrepancy, and Playwright visual/WCAG 2.2 AA certification.
             </li>
           </ul>
         </article>
@@ -101,7 +182,7 @@ export const AboutView: React.FC = () => {
         <article className="card">
           <h3 className="card-title">
             <Clock size={17} aria-hidden="true" />
-            Honest Scope &amp; Roadmap
+            Honest Scope &amp; Limitations
           </h3>
           <p style={{ marginTop: 0, fontSize: "0.86rem", color: "var(--text-secondary)" }}>
             This software is an <strong>individual hackathon Testnet MVP</strong> built by Pablo
@@ -113,14 +194,14 @@ export const AboutView: React.FC = () => {
       </div>
 
       <section className="card">
-        <h3 className="card-title">Implemented vs. Planned Capabilities</h3>
+        <h3 className="card-title">Implemented &amp; Verified Capabilities vs. Commercial Roadmap</h3>
         <div className="table-wrap">
           <table className="data-table">
             <thead>
               <tr>
                 <th>Capability</th>
                 <th>Status</th>
-                <th>Details</th>
+                <th>Verification Evidence</th>
               </tr>
             </thead>
             <tbody>
@@ -128,42 +209,53 @@ export const AboutView: React.FC = () => {
                 <td>Protected Treasury Vault + MAOB + Independent Authorities (Plutus V3)</td>
                 <td>
                   <span className="badge badge-safe">
-                    <CheckCircle2 size={12} aria-hidden="true" /> Implemented &amp; Certified (Preprod)
+                    <CheckCircle2 size={12} aria-hidden="true" /> Implemented &amp; Verified (Preprod)
                   </span>
                 </td>
-                <td>RUN005 &amp; RUN006 certified; 0 lovelace discrepancy across 28 Preprod txs.</td>
+                <td>Blueprint SHA-256 preserved; 0 lovelace discrepancy across 28 Preprod txs.</td>
               </tr>
               <tr>
                 <td>ContractsLibrary Settings Pause/Unpause &amp; Independent Terminal Recovery</td>
                 <td>
                   <span className="badge badge-safe">
-                    <CheckCircle2 size={12} aria-hidden="true" /> Implemented &amp; Certified (Preprod)
+                    <CheckCircle2 size={12} aria-hidden="true" /> Implemented &amp; Verified (Preprod)
                   </span>
                 </td>
-                <td>Verified isolated pause rejection (PP031) and combined zero-MAOB + paused recovery (OBS04).</td>
+                <td>Verified isolated pause rejection (PP031) and zero-MAOB + paused recovery (OBS04).</td>
               </tr>
               <tr>
                 <td>Enterprise Treasury Protection Console, Simulator, CIP-30 &amp; Audit Center</td>
                 <td>
                   <span className="badge badge-safe">
-                    <CheckCircle2 size={12} aria-hidden="true" /> Implemented (RUN007)
+                    <CheckCircle2 size={12} aria-hidden="true" /> Implemented &amp; Verified
                   </span>
                 </td>
-                <td>Connected to live Preprod Demo Vault read-only + local Devnet transactional flows.</td>
+                <td>Live Preprod Demo Vault read-only + local Devnet transactional flows + WCAG 2.2 AA.</td>
               </tr>
               <tr>
-                <td>AI Risk Sentinel (Advisory Scoring &amp; Baseline Anomaly Detection)</td>
+                <td>AI Risk Sentinel (Layer A Deterministic + Async Layer B Local Open-Weights)</td>
                 <td>
-                  <span className="badge badge-warn">Planned (RUN008)</span>
+                  <span className="badge badge-safe">
+                    <CheckCircle2 size={12} aria-hidden="true" /> Implemented &amp; Verified
+                  </span>
                 </td>
-                <td>Typed data contracts frozen in RUN007; strictly non-authoritative advisory layer.</td>
+                <td>Decoupled async inference, semantic factual grounding, memo-echo suppression &amp; fallback.</td>
               </tr>
               <tr>
-                <td>Property-Based Fuzzing, Pitch Deck &amp; Financial Model</td>
+                <td>Property-Based Fuzzing, Concurrency Locks &amp; Adversarial Certification</td>
                 <td>
-                  <span className="badge badge-neutral">Planned (RUN009+)</span>
+                  <span className="badge badge-safe">
+                    <CheckCircle2 size={12} aria-hidden="true" /> Verified (Internal QA)
+                  </span>
                 </td>
-                <td>Scheduled for final hardening and competition submission preparation.</td>
+                <td>12,000 Aiken PBT iterations, 5/5 killed mutants, 20×5 concurrency &amp; provider-ambiguity locks.</td>
+              </tr>
+              <tr>
+                <td>Multi-Tenant Cloud SaaS, External Third-Party Audit &amp; Mainnet Launch</td>
+                <td>
+                  <span className="badge badge-neutral">Post-Hackathon Roadmap</span>
+                </td>
+                <td>Commercial roadmap items; not implemented or claimed in this Testnet MVP.</td>
               </tr>
             </tbody>
           </table>

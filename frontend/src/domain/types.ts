@@ -520,6 +520,20 @@ export interface EvidenceProvenanceBreakdown {
   };
 }
 
+export interface DeterministicFinancialFacts {
+  operation: "spend" | "deposit" | "renew_budget" | "recover";
+  executionStage: "PREFLIGHT_UNEXECUTED" | "ADVISORY_READ_ONLY" | "LEDGER_CONFIRMED";
+  currentVaultCapitalLovelace: string;
+  projectedVaultCapitalLovelace: string;
+  initialEpochMaobLovelace: string;
+  currentRemainingMaobLovelace: string;
+  projectedRemainingMaobLovelace: string;
+  requestedAmountLovelace: string;
+  authorizationEpoch: string;
+  recipientAddress: string | null;
+  summaryLine: string;
+}
+
 export interface RiskAssessmentResult {
   requestId: string;
   severity: RiskSeverity;
@@ -532,6 +546,7 @@ export interface RiskAssessmentResult {
   deterministicScore: number;
   deterministicSeverity: RiskSeverity;
   deterministicRecommendation: RiskRecommendation;
+  deterministicFinancialFacts?: DeterministicFinancialFacts;
   aiStatus: AiProviderStatus;
   aiAssessment: AiContextualAssessment;
   onChainValidation: {

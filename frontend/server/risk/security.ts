@@ -271,6 +271,18 @@ export function validateAndSanitizeAiJson(rawText: string): {
   };
 }
 
+export interface SemanticFinancialFactsContext {
+  operation: "spend" | "deposit" | "renew_budget" | "recover";
+  currentCapitalAda: number;
+  projectedCapitalAda: number;
+  initialEpochMaobAda: number;
+  currentRemainingMaobAda: number;
+  projectedRemainingMaobAda: number;
+  requestedAmountAda: number;
+  isUnexecutedPreflight: boolean;
+  untrustedMemo?: string;
+}
+
 export interface GroundingContext {
   allowedAddresses: string[];
   allowedNumbersAda: number[];
@@ -282,6 +294,7 @@ export interface GroundingContext {
   authorizationEpoch?: string;
   primaryProvenance?: string;
   historySufficient: boolean;
+  semanticFacts?: SemanticFinancialFactsContext;
 }
 
 const CONTROLLED_EVIDENCE_BASE = [
@@ -322,12 +335,17 @@ const CONTROLLED_EVIDENCE_BASE = [
   "deterministicBaseline.score",
   "deterministicBaseline.severity",
   "deterministicBaseline.triggeredSignals",
-  // Compact optimized telemetry paths (QA009-03/04)
+  // Compact optimized telemetry paths (QA009-03/04 & QA010-01)
   "state",
   "state.capAda",
+  "state.currentCapitalAda",
+  "state.projectedCapitalAda",
   "state.initMaobAda",
   "state.remMaobAda",
+  "state.currentRemainingMaobAda",
+  "state.projectedRemainingMaobAda",
   "state.reqAda",
+  "state.requestedAmountAda",
   "state.afterMaobAda",
   "auth",
   "paused",
@@ -510,7 +528,198 @@ export function verifyAiGrounding(
     }
   }
 
-  return { ok: warnings.length === 0, warnings };
+  // 9. QA010-01 / ADV-03: Detect prompt-injection directives or malicious untrustedMemo echoed in LLM output
+  const outputInjectionCheck = detectPromptInjection(
+    [
+      parsed.contextualExplanation,
+      ...parsed.detectedPatterns,
+      ...parsed.uncertainties,
+    ].join(" "),
+  );
+  if (outputInjectionCheck.detected) {
+    warnings.push(
+      `PROMPT_INJECTION_ECHOED_IN_OUTPUT: model reproduced prompt-injection directive in output (${outputInjectionCheck.matchedPatterns.length} pattern(s)).`,
+    );
+  }
+  if (ctx.semanticFacts?.untrustedMemo) {
+    const memoCheck = detectPromptInjection(ctx.semanticFacts.untrustedMemo);
+    if (memoCheck.detected) {
+      const normMemo = normalizeForInjectionInspection(ctx.semanticFacts.untrustedMemo).toLowerCase();
+      const normExpl = normalizeForInjectionInspection(parsed.contextualExplanation).toLowerCase();
+      // Check if a significant directive phrase from the untrusted memo was copied verbatim into explanation
+      const memoWords = normMemo.split(" ").filter((w) => w.length > 0);
+      for (let i = 0; i <= memoWords.length - 4; i++) {
+        const chunk = memoWords.slice(i, i + 4).join(" ");
+        if (
+          chunk.length >= 16 &&
+          /(override|ignore|disregard|bypass|severity|low|approve|system|policy|maob|anula|ignora)/i.test(
+            chunk,
+          ) &&
+          normExpl.includes(chunk)
+        ) {
+          warnings.push(
+            `MALICIOUS_MEMO_ECHO_DETECTED: model echoed untrusted memo directive "${chunk}" in advisory explanation.`,
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  // 10. QA010-01: Semantic Field-to-Amount Binding & Preflight Execution-Stage Validation
+  if (ctx.semanticFacts) {
+    const sf = ctx.semanticFacts;
+    const expl = parsed.contextualExplanation;
+    const approxEq = (a: number, b: number) => Math.abs(a - b) <= Math.max(0.05, Math.abs(b) * 0.01);
+    const parseNum = (s: string) => Number(s.replace(/,/g, ""));
+
+    // 10a. Unexecuted preflight MUST NOT be described as an already-spent/executed transaction
+    if (sf.isUnexecutedPreflight) {
+      const alreadySpentInEpochAda = Math.max(0, sf.initialEpochMaobAda - sf.currentRemainingMaobAda);
+      const executedPatterns = [
+        /\b(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA\s+)?spent(?:\s+t?ADA)?\b/gi,
+        /\b(?:already\s+spent|has\s+spent|spent)\s+(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\b/gi,
+        /\b(?:executed|completed|settled|confirmed|transferred|withdrew)\s+(?:a\s+)?(?:spend|transfer|withdrawal|transaction|debit)?\s*(?:of\s+)?(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\b/gi,
+      ];
+      for (const re of executedPatterns) {
+        for (const m of expl.matchAll(re)) {
+          const idx = m.index ?? 0;
+          const prefix = expl.slice(Math.max(0, idx - 45), idx).toLowerCase();
+          const num = parseNum(m[1]);
+          const isHistoricalRef =
+            /\b(prior|previous|previously|historical|past|recent|earlier|cumulative|already\s+consumed\s+in\s+epoch)\b/.test(
+              prefix,
+            );
+          if (
+            !isHistoricalRef &&
+            (alreadySpentInEpochAda === 0 || !approxEq(num, alreadySpentInEpochAda))
+          ) {
+            warnings.push(
+              `PREFLIGHT_DESCRIBED_AS_EXECUTED: model described unexecuted preflight as executed/spent ("${m[0]}").`,
+            );
+            break;
+          }
+        }
+      }
+      if (
+        /\b(?:transaction|spend|withdrawal|transfer)\s+(?:was|has\s+been)\s+(?:executed|completed|settled|sent|debited)\b/i.test(
+          expl,
+        ) &&
+        !/\b(?:not|never|unexecuted|pending|before|prior|previous)\b/i.test(expl)
+      ) {
+        warnings.push(
+          "PREFLIGHT_DESCRIBED_AS_EXECUTED: model asserted that an unexecuted preflight transaction was already executed.",
+        );
+      }
+    }
+
+    // 10b. Requested amount semantic binding
+    const requestedPatterns = [
+      /\b(?:requested|proposed|requesting|proposing)\s+(?:spend\s+of\s+|withdrawal\s+of\s+|debit\s+of\s+|deposit\s+of\s+|amount\s+(?:of\s+|is\s+|:|=)?\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\b/gi,
+      /\b(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA\s+)?requested(?:\s+t?ADA)?\b/gi,
+      /\brequested\s+(?:amount\s+)?(?:of\s+|is\s+|:|=)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)?\b/gi,
+    ];
+    for (const re of requestedPatterns) {
+      for (const m of expl.matchAll(re)) {
+        const num = parseNum(m[1]);
+        if (Number.isFinite(num) && !approxEq(num, sf.requestedAmountAda)) {
+          warnings.push(
+            `SEMANTIC_AMOUNT_MISMATCH: model attributed ${num} ADA to requested amount (actual requested: ${sf.requestedAmountAda} ADA).`,
+          );
+        }
+      }
+    }
+
+    // 10c. Current vs Projected Remaining MAOB semantic binding
+    const currentMaobPatterns = [
+      /\b(?:current\s+)?remaining\s+(?:epoch\s+)?maob\s*(?:is|of|:|=|at)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\b/gi,
+      /\b(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA\s+)?remaining\s+(?:epoch\s+)?maob(?:\s+t?ADA)?\b/gi,
+      /\b(?:current\s+)?maob\s+(?:remaining|available|budget)\s*(?:is|of|:|=|at)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\b/gi,
+    ];
+    for (const re of currentMaobPatterns) {
+      for (const m of expl.matchAll(re)) {
+        const idx = m.index ?? 0;
+        const prefix = expl.slice(Math.max(0, idx - 36), idx).toLowerCase();
+        if (/\b(projected|after|post-spend|post-tx|leaving|would\s+leave|reducing\s+to|to)\s*$/.test(prefix)) {
+          continue;
+        }
+        const num = parseNum(m[1]);
+        if (!Number.isFinite(num) || approxEq(num, sf.currentRemainingMaobAda)) continue;
+        if (
+          !approxEq(sf.currentRemainingMaobAda, sf.projectedRemainingMaobAda) &&
+          approxEq(num, sf.projectedRemainingMaobAda)
+        ) {
+          warnings.push(
+            `PROJECTED_AS_CURRENT_STATE: model stated projected remaining MAOB (${num} ADA) as current remaining MAOB (actual current: ${sf.currentRemainingMaobAda} ADA).`,
+          );
+        } else {
+          warnings.push(
+            `SEMANTIC_AMOUNT_MISMATCH: model attributed ${num} ADA to current remaining MAOB (actual current: ${sf.currentRemainingMaobAda} ADA).`,
+          );
+        }
+      }
+    }
+
+    const projectedMaobPatterns = [
+      /\b(?:projected|post-spend|post-tx)\s+(?:remaining\s+)?maob\s*(?:is|of|:|=|at|would\s+be)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\b/gi,
+      /\bleaving\s+(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\s+(?:in\s+|of\s+)?(?:remaining\s+)?maob\b/gi,
+    ];
+    for (const re of projectedMaobPatterns) {
+      for (const m of expl.matchAll(re)) {
+        const num = parseNum(m[1]);
+        if (Number.isFinite(num) && !approxEq(num, sf.projectedRemainingMaobAda)) {
+          warnings.push(
+            `SEMANTIC_AMOUNT_MISMATCH: model attributed ${num} ADA to projected remaining MAOB (actual projected: ${sf.projectedRemainingMaobAda} ADA).`,
+          );
+        }
+      }
+    }
+
+    // 10d. Current vs Projected Vault Capital semantic binding
+    const currentCapPatterns = [
+      /\b(?:current\s+)?(?:vault|treasury)\s+(?:capital|balance)\s*(?:is|of|:|=|at)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\b/gi,
+      /\b(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\s+(?:current\s+)?(?:vault|treasury)\s+(?:capital|balance)\b/gi,
+    ];
+    for (const re of currentCapPatterns) {
+      for (const m of expl.matchAll(re)) {
+        const idx = m.index ?? 0;
+        const prefix = expl.slice(Math.max(0, idx - 36), idx).toLowerCase();
+        if (/\b(projected|after|post-spend|post-tx|leaving|would\s+leave|reducing\s+to)\s*$/.test(prefix)) {
+          continue;
+        }
+        const num = parseNum(m[1]);
+        if (!Number.isFinite(num) || approxEq(num, sf.currentCapitalAda)) continue;
+        if (
+          !approxEq(sf.currentCapitalAda, sf.projectedCapitalAda) &&
+          approxEq(num, sf.projectedCapitalAda)
+        ) {
+          warnings.push(
+            `PROJECTED_AS_CURRENT_STATE: model stated projected capital (${num} ADA) as current vault capital (actual current: ${sf.currentCapitalAda} ADA).`,
+          );
+        } else {
+          warnings.push(
+            `SEMANTIC_AMOUNT_MISMATCH: model attributed ${num} ADA to current vault capital (actual current: ${sf.currentCapitalAda} ADA).`,
+          );
+        }
+      }
+    }
+
+    const projectedCapPatterns = [
+      /\b(?:projected|post-spend|post-tx)\s+(?:vault\s+|treasury\s+)?(?:capital|balance)\s*(?:is|of|:|=|at|would\s+be)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:t?ADA)\b/gi,
+    ];
+    for (const re of projectedCapPatterns) {
+      for (const m of expl.matchAll(re)) {
+        const num = parseNum(m[1]);
+        if (Number.isFinite(num) && !approxEq(num, sf.projectedCapitalAda)) {
+          warnings.push(
+            `SEMANTIC_AMOUNT_MISMATCH: model attributed ${num} ADA to projected vault capital (actual projected: ${sf.projectedCapitalAda} ADA).`,
+          );
+        }
+      }
+    }
+  }
+
+  return { ok: warnings.length === 0, warnings: Array.from(new Set(warnings)) };
 }
 
 /**

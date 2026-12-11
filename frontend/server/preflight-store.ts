@@ -24,8 +24,86 @@ export type ReconciliationOutcome =
   | "DEFINITIVELY_REJECTED_INPUT_SPENT"
   | "EXPIRED_UNCONFIRMED_RELEASED"
   | "STILL_PENDING_LOCK_RETAINED"
+  | "IN_FLIGHT_SUBMISSION_ACTIVE_LOCK_RETAINED"
+  | "PROVIDER_AMBIGUOUS_LOCK_RETAINED"
+  | "CONCURRENT_RECONCILIATION_IN_PROGRESS"
   | "ALREADY_TERMINAL"
   | "NOT_FOUND";
+
+type TxLookupClassification =
+  | { kind: "FOUND"; info: { hash: string; block?: string | null; slot?: number | string | null } }
+  | { kind: "NOT_FOUND" }
+  | { kind: "AMBIGUOUS_ERROR"; errorCode: string; detail: string };
+
+function classifyTxLookupError(err: unknown): TxLookupClassification {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const status =
+    typeof err === "object" && err !== null
+      ? Number(
+          (err as { status?: unknown; statusCode?: unknown; response?: { status?: unknown } })
+            .status ??
+            (err as { statusCode?: unknown }).statusCode ??
+            (err as { response?: { status?: unknown } }).response?.status ??
+            NaN,
+        )
+      : NaN;
+
+  // Transient / rate-limit / server / timeout errors MUST NEVER be treated as "TXID absent" (QA010-02)
+  if (
+    status === 429 ||
+    /\b429\b|too\s+many\s+requests|rate\s*limit/i.test(msg)
+  ) {
+    return {
+      kind: "AMBIGUOUS_ERROR",
+      errorCode: "HTTP_429_RATE_LIMITED",
+      detail: "Provider returned HTTP 429 (rate limited) during TXID verification.",
+    };
+  }
+  if (
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    status === 500 ||
+    /\b50[0234]\b|service\s+unavailable|bad\s+gateway|gateway\s+timeout|internal\s+server\s+error/i.test(
+      msg,
+    )
+  ) {
+    return {
+      kind: "AMBIGUOUS_ERROR",
+      errorCode: status === 503 || /\b503\b/.test(msg) ? "HTTP_503_UNAVAILABLE" : "HTTP_5XX_PROVIDER_ERROR",
+      detail: `Provider returned transient server error (${Number.isFinite(status) ? `HTTP ${status}` : msg.slice(0, 80)}).`,
+    };
+  }
+  if (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    /timeout|timed\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|fetch\s+failed|network\s+error|socket\s+hang\s+up|aborted/i.test(
+      msg,
+    )
+  ) {
+    return {
+      kind: "AMBIGUOUS_ERROR",
+      errorCode: "NETWORK_TIMEOUT_OR_UNREACHABLE",
+      detail: `Provider lookup timed out or failed transiently (${msg.slice(0, 80) || "network error"}).`,
+    };
+  }
+
+  // Only explicit 404 / not-found responses mean "not currently indexed" (still NOT definitive rejection alone!)
+  if (
+    status === 404 ||
+    /\b404\b|not\s*found|tx\s+(?:not\s+found|does\s+not\s+exist)|requested\s+component\s+has\s+not\s+been\s+found/i.test(
+      msg,
+    )
+  ) {
+    return { kind: "NOT_FOUND" };
+  }
+
+  // Conservative default: any unknown exception is AMBIGUOUS_ERROR -> NEVER release locks!
+  return {
+    kind: "AMBIGUOUS_ERROR",
+    errorCode: "UNKNOWN_PROVIDER_EXCEPTION",
+    detail: `Unclassified provider exception during TXID lookup (${msg.slice(0, 80) || "unknown error"}).`,
+  };
+}
 
 export interface SessionReconciliationResult {
   preflightId: string | null;
@@ -112,6 +190,7 @@ export class PreflightSessionStore {
   private readonly lockedInputRefs = new Map<string, string>();
   private readonly lockedCollateralRefs = new Map<string, string>();
   private readonly confirmedTxHashes = new Set<string>();
+  private readonly reconcilingIds = new Set<string>();
   private readonly ttlMs: number;
   private readonly maxRecords: number;
   private readonly terminalRetentionMs: number;
@@ -379,7 +458,7 @@ export class PreflightSessionStore {
 
   markSubmitted(preflightId: string, txHash: string): void {
     const rec = this.records.get(preflightId);
-    if (!rec) return;
+    if (!rec || rec.status === "CONFIRMED") return;
     const norm = txHash.trim().toLowerCase();
     rec.status = "SUBMITTED";
     rec.consumed = true;
@@ -392,7 +471,7 @@ export class PreflightSessionStore {
 
   markUnknown(preflightId: string, reason: string): void {
     const rec = this.records.get(preflightId);
-    if (!rec) return;
+    if (!rec || rec.status === "CONFIRMED") return;
     rec.status = "UNKNOWN";
     rec.consumed = true;
     rec.submittedAtMs = rec.submittedAtMs ?? Date.now();
@@ -445,7 +524,7 @@ export class PreflightSessionStore {
    */
   markRejected(preflightId: string, reason: string, releaseLocks = true): void {
     const rec = this.records.get(preflightId);
-    if (!rec) return;
+    if (!rec || rec.status === "CONFIRMED") return;
     const now = Date.now();
     rec.status = "REJECTED";
     rec.consumed = true;
@@ -458,15 +537,16 @@ export class PreflightSessionStore {
   }
 
   /**
-   * Verifiable reconciliation of a SUBMITTED or UNKNOWN session against ledger state (QA009-01).
-   * Evaluates:
-   *   1. TXID confirmation via `provider.fetchTxInfo(txHash)` -> CONFIRMED + release locks.
-   *   2. Spent-input divergence: if any spent operational/vault input is already absent from live
-   *      UTxO set while `fetchTxInfo(txHash)` remains unconfirmed -> definitively invalidated by
-   *      another confirmed tx -> REJECTED + release locks.
-   *   3. Validity interval (`ttlSlot`): if current chain slot > `ttlSlot` while `fetchTxInfo(txHash)`
-   *      remains unconfirmed -> tx can never enter ledger -> REJECTED + release locks.
-   *   4. Otherwise -> retain locks conservatively (`STILL_PENDING_LOCK_RETAINED`).
+   * Verifiable reconciliation of a SUBMITTED or UNKNOWN session against ledger state (QA009-01 / QA010-02).
+   * Hard invariants:
+   *   - NEVER releases locks or mutates an active `IN_FLIGHT` session whose `/api/tx/submit` may still complete.
+   *   - Serializes concurrent reconciliation calls per session (`reconcilingIds`).
+   *   - Strictly distinguishes TXID `FOUND`, explicit `NOT_FOUND` (404 / null), and `AMBIGUOUS_ERROR`
+   *     (timeout / HTTP 429 / HTTP 503 / 5xx / network / unclassified exception).
+   *   - NEVER declares `REJECTED` unless TXID is cleanly `NOT_FOUND` AND either (a) a spent input is
+   *     verifiably absent on a clean UTxO query followed by a clean `NOT_FOUND` TXID re-check, or
+   *     (b) chain tip slot > `ttlSlot` followed by a clean `NOT_FOUND` TXID re-check.
+   *   - Re-checks `rec.status` after every `await` to prevent concurrent state corruption.
    */
   async reconcileSession(
     preflightIdOrTxHash: string,
@@ -506,124 +586,183 @@ export class PreflightSessionStore {
       };
     }
 
-    // 1. Check authoritative TXID confirmation
-    const checkTxConfirmed = async () => {
-      try {
-        const info = await provider.fetchTxInfo(txHash);
-        if (info && info.hash) return info;
-      } catch {
-        // Not indexed or unavailable yet
-      }
-      return null;
-    };
-
-    const confirmedInfo = await checkTxConfirmed();
-    if (confirmedInfo) {
-      this.markConfirmed(rec.preflightId, {
-        blockHash: confirmedInfo.block ?? null,
-        slot:
-          typeof confirmedInfo.slot === "number"
-            ? confirmedInfo.slot
-            : Number(confirmedInfo.slot ?? 0) || null,
-      });
+    // QA010-02: NEVER allow parallel reconciliation to release locks while an active IN_FLIGHT submission can still complete
+    if (prevStatus === "IN_FLIGHT") {
       return {
         preflightId: rec.preflightId,
         txHash,
         previousStatus: prevStatus,
-        newStatus: "CONFIRMED",
-        outcome: "CONFIRMED",
-        locksReleased: true,
-        reason: `Transaction ${txHash} confirmed on-chain; input and collateral locks released while TXID replay protection remains active.`,
+        newStatus: "IN_FLIGHT",
+        outcome: "IN_FLIGHT_SUBMISSION_ACTIVE_LOCK_RETAINED",
+        locksReleased: false,
+        reason: `Session ${rec.preflightId} is currently IN_FLIGHT (active submission executing). Locks retained strictly until submit finishes and transitions to SUBMITTED, UNKNOWN, or REJECTED.`,
         reconciledAtUtc: nowUtc,
         scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
       };
     }
 
-    // 2. Check ledger UTxO state for vault & operational inputs
-    const addressesToQuery = new Set<string>();
-    if (rec.vaultAddress) addressesToQuery.add(rec.vaultAddress);
-    if (rec.settingsAddress) addressesToQuery.add(rec.settingsAddress);
-    const payerAddrs =
-      rec.payerAddresses && rec.payerAddresses.length > 0 ? rec.payerAddresses : [rec.payerAddress];
-    for (const a of payerAddrs) addressesToQuery.add(a);
-
-    const liveRefs = new Set<string>();
-    let utxoQuerySucceeded = false;
-    try {
-      for (const addr of addressesToQuery) {
-        const utxos = await provider.fetchAddressUTxOs(addr);
-        for (const u of utxos) {
-          liveRefs.add(`${u.input.txHash.toLowerCase()}#${u.input.outputIndex}`);
-        }
-      }
-      utxoQuerySucceeded = true;
-    } catch {
-      utxoQuerySucceeded = false;
+    if (this.reconcilingIds.has(rec.preflightId)) {
+      return {
+        preflightId: rec.preflightId,
+        txHash,
+        previousStatus: prevStatus,
+        newStatus: rec.status,
+        outcome: "CONCURRENT_RECONCILIATION_IN_PROGRESS",
+        locksReleased: false,
+        reason: `Reconciliation is already in progress for session ${rec.preflightId}; locks retained conservatively.`,
+        reconciledAtUtc: nowUtc,
+        scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
+      };
     }
 
-    if (utxoQuerySucceeded) {
-      const spentRefs = this.collectLockedInputs(rec);
-      const missingInput = spentRefs.find((r) => !liveRefs.has(r));
-      if (missingInput) {
-        // Re-check TXID once more in case confirmation occurred right between the two queries!
-        const raceConfirmed = await checkTxConfirmed();
-        if (raceConfirmed) {
-          this.markConfirmed(rec.preflightId, {
-            blockHash: raceConfirmed.block ?? null,
-            slot:
-              typeof raceConfirmed.slot === "number"
-                ? raceConfirmed.slot
-                : Number(raceConfirmed.slot ?? 0) || null,
-          });
+    this.reconcilingIds.add(rec.preflightId);
+    try {
+      const checkTxStatus = async (): Promise<TxLookupClassification> => {
+        try {
+          const info = await provider.fetchTxInfo(txHash);
+          if (info && typeof info === "object" && typeof info.hash === "string" && info.hash.length > 0) {
+            if (info.hash.toLowerCase() !== txHash) {
+              return {
+                kind: "AMBIGUOUS_ERROR",
+                errorCode: "PROVIDER_TXHASH_MISMATCH",
+                detail: `Provider returned mismatched tx hash ${info.hash} while querying ${txHash}.`,
+              };
+            }
+            return { kind: "FOUND", info };
+          }
+          if (info === null || info === undefined) {
+            return { kind: "NOT_FOUND" };
+          }
+          return {
+            kind: "AMBIGUOUS_ERROR",
+            errorCode: "MALFORMED_PROVIDER_TX_RESPONSE",
+            detail: "Provider returned non-null object without a valid transaction hash.",
+          };
+        } catch (err) {
+          return classifyTxLookupError(err);
+        }
+      };
+
+      const guardPostAwaitState = (): SessionReconciliationResult | null => {
+        if (rec.status === "CONFIRMED" || rec.status === "REJECTED" || rec.status === "EXPIRED") {
           return {
             preflightId: rec.preflightId,
             txHash,
             previousStatus: prevStatus,
-            newStatus: "CONFIRMED",
-            outcome: "CONFIRMED",
-            locksReleased: true,
-            reason: `Transaction ${txHash} confirmed on-chain during UTxO reconciliation; locks released.`,
+            newStatus: rec.status,
+            outcome: "ALREADY_TERMINAL",
+            locksReleased: false,
+            reason: `Session transitioned concurrently to terminal state ${rec.status} during reconciliation.`,
             reconciledAtUtc: nowUtc,
             scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
           };
         }
+        if (rec.status === "IN_FLIGHT") {
+          return {
+            preflightId: rec.preflightId,
+            txHash,
+            previousStatus: prevStatus,
+            newStatus: "IN_FLIGHT",
+            outcome: "IN_FLIGHT_SUBMISSION_ACTIVE_LOCK_RETAINED",
+            locksReleased: false,
+            reason: "Session is IN_FLIGHT; locks retained conservatively.",
+            reconciledAtUtc: nowUtc,
+            scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
+          };
+        }
+        return null;
+      };
 
-        // Input is no longer unspent AND txHash is not confirmed -> consumed by another transaction!
-        this.markRejected(
-          rec.preflightId,
-          `RECONCILED_INPUT_SPENT_BY_OTHER_TX: input ${missingInput} is spent while ${txHash} is absent from ledger.`,
-          true,
-        );
+      // 1. Check authoritative TXID confirmation with strict error classification (QA010-02)
+      const firstTx = await checkTxStatus();
+      const postFirstGuard = guardPostAwaitState();
+      if (postFirstGuard) return postFirstGuard;
+
+      if (firstTx.kind === "FOUND") {
+        this.markConfirmed(rec.preflightId, {
+          blockHash: firstTx.info.block ?? null,
+          slot:
+            typeof firstTx.info.slot === "number"
+              ? firstTx.info.slot
+              : Number(firstTx.info.slot ?? 0) || null,
+        });
         return {
           preflightId: rec.preflightId,
           txHash,
           previousStatus: prevStatus,
-          newStatus: "REJECTED",
-          outcome: "DEFINITIVELY_REJECTED_INPUT_SPENT",
+          newStatus: "CONFIRMED",
+          outcome: "CONFIRMED",
           locksReleased: true,
-          reason: `Input UTxO ${missingInput} is already spent on-chain while ${txHash} was not confirmed; original transaction can no longer confirm and locks were safely released.`,
+          reason: `Transaction ${txHash} confirmed on-chain; input and collateral locks released while TXID replay protection remains active.`,
           reconciledAtUtc: nowUtc,
           scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
         };
       }
-    }
 
-    // 3. Check validity interval (TTL slot) expiry against live chain tip
-    if (rec.inspection.ttlSlot !== null && typeof provider.get === "function") {
+      if (firstTx.kind === "AMBIGUOUS_ERROR") {
+        rec.reconciledAtMs = Date.now();
+        return {
+          preflightId: rec.preflightId,
+          txHash,
+          previousStatus: prevStatus,
+          newStatus: rec.status,
+          outcome: "PROVIDER_AMBIGUOUS_LOCK_RETAINED",
+          locksReleased: false,
+          reason: `Cannot verify TXID ${txHash} due to provider error [${firstTx.errorCode}]: ${firstTx.detail} Locks retained conservatively (never marked REJECTED on lookup failure).`,
+          reconciledAtUtc: nowUtc,
+          scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
+        };
+      }
+
+      // 2. firstTx.kind === "NOT_FOUND" -> check ledger UTxO state for vault & operational inputs
+      const addressesToQuery = new Set<string>();
+      if (rec.vaultAddress) addressesToQuery.add(rec.vaultAddress);
+      if (rec.settingsAddress) addressesToQuery.add(rec.settingsAddress);
+      const payerAddrs =
+        rec.payerAddresses && rec.payerAddresses.length > 0 ? rec.payerAddresses : [rec.payerAddress];
+      for (const a of payerAddrs) addressesToQuery.add(a);
+
+      const liveRefs = new Set<string>();
+      let utxoQuerySucceeded = false;
+      let utxoErrorDetail: string | null = null;
       try {
-        const latestBlock = (await provider.get("blocks/latest")) as { slot?: number | string };
-        const currentSlot = Number(latestBlock?.slot ?? NaN);
-        const ttlSlot = Number(rec.inspection.ttlSlot);
-        if (Number.isFinite(currentSlot) && Number.isFinite(ttlSlot) && currentSlot > ttlSlot) {
-          // Final TXID check after observing chain slot > ttlSlot
-          const lateConfirmed = await checkTxConfirmed();
-          if (lateConfirmed) {
+        for (const addr of addressesToQuery) {
+          const utxos = await provider.fetchAddressUTxOs(addr);
+          if (!Array.isArray(utxos)) {
+            throw new Error("Provider returned non-array UTxO payload.");
+          }
+          for (const u of utxos) {
+            if (!u?.input?.txHash || typeof u.input.outputIndex !== "number") {
+              throw new Error("Provider returned malformed UTxO entry.");
+            }
+            liveRefs.add(`${u.input.txHash.toLowerCase()}#${u.input.outputIndex}`);
+          }
+        }
+        utxoQuerySucceeded = true;
+      } catch (err) {
+        utxoQuerySucceeded = false;
+        utxoErrorDetail = err instanceof Error ? err.message : "UTxO lookup failed";
+      }
+
+      const postUtxoGuard = guardPostAwaitState();
+      if (postUtxoGuard) return postUtxoGuard;
+
+      if (utxoQuerySucceeded) {
+        const spentRefs = this.collectLockedInputs(rec);
+        const missingInput = spentRefs.find((r) => !liveRefs.has(r));
+        if (missingInput) {
+          // Re-check TXID cleanly before declaring input spent by another tx (handles confirmation race + provider inconsistency)
+          const raceCheck = await checkTxStatus();
+          const postRaceGuard = guardPostAwaitState();
+          if (postRaceGuard) return postRaceGuard;
+
+          if (raceCheck.kind === "FOUND") {
             this.markConfirmed(rec.preflightId, {
-              blockHash: lateConfirmed.block ?? null,
+              blockHash: raceCheck.info.block ?? null,
               slot:
-                typeof lateConfirmed.slot === "number"
-                  ? lateConfirmed.slot
-                  : Number(lateConfirmed.slot ?? 0) || null,
+                typeof raceCheck.info.slot === "number"
+                  ? raceCheck.info.slot
+                  : Number(raceCheck.info.slot ?? 0) || null,
             });
             return {
               preflightId: rec.preflightId,
@@ -632,15 +771,31 @@ export class PreflightSessionStore {
               newStatus: "CONFIRMED",
               outcome: "CONFIRMED",
               locksReleased: true,
-              reason: `Transaction ${txHash} confirmed before validity deadline; locks released.`,
+              reason: `Transaction ${txHash} confirmed on-chain during UTxO reconciliation; locks released.`,
               reconciledAtUtc: nowUtc,
               scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
             };
           }
 
+          if (raceCheck.kind === "AMBIGUOUS_ERROR") {
+            rec.reconciledAtMs = Date.now();
+            return {
+              preflightId: rec.preflightId,
+              txHash,
+              previousStatus: prevStatus,
+              newStatus: rec.status,
+              outcome: "PROVIDER_AMBIGUOUS_LOCK_RETAINED",
+              locksReleased: false,
+              reason: `Provider inconsistency: input ${missingInput} appeared absent from UTxO set, but TXID re-check failed [${raceCheck.errorCode}]: ${raceCheck.detail} Locks retained conservatively.`,
+              reconciledAtUtc: nowUtc,
+              scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
+            };
+          }
+
+          // Input is cleanly absent AND both TXID checks returned clean NOT_FOUND -> consumed by another confirmed tx
           this.markRejected(
             rec.preflightId,
-            `RECONCILED_TTL_EXPIRED_UNCONFIRMED: chain slot ${currentSlot} passed validity TTL slot ${ttlSlot} without confirmation.`,
+            `RECONCILED_INPUT_SPENT_BY_OTHER_TX: input ${missingInput} is spent while ${txHash} is cleanly absent from ledger.`,
             true,
           );
           return {
@@ -648,31 +803,120 @@ export class PreflightSessionStore {
             txHash,
             previousStatus: prevStatus,
             newStatus: "REJECTED",
-            outcome: "EXPIRED_UNCONFIRMED_RELEASED",
+            outcome: "DEFINITIVELY_REJECTED_INPUT_SPENT",
             locksReleased: true,
-            reason: `Transaction validity interval expired (current slot ${currentSlot} > TTL ${ttlSlot}) with no on-chain confirmation; transaction can never be accepted by ledger and locks were safely released.`,
+            reason: `Input UTxO ${missingInput} is already spent on-chain while ${txHash} was cleanly absent from ledger; original transaction can no longer confirm and locks were safely released.`,
             reconciledAtUtc: nowUtc,
             scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
           };
         }
-      } catch {
-        // Cannot verify slot -> stay conservative
       }
-    }
 
-    // 4. Still potentially in mempool / in-flight on network -> retain locks!
-    rec.reconciledAtMs = Date.now();
-    return {
-      preflightId: rec.preflightId,
-      txHash,
-      previousStatus: prevStatus,
-      newStatus: rec.status,
-      outcome: "STILL_PENDING_LOCK_RETAINED",
-      locksReleased: false,
-      reason: `Transaction ${txHash} is not confirmed yet, its inputs remain unspent, and its validity window has not elapsed. Locks retained conservatively to prevent double-submit.`,
-      reconciledAtUtc: nowUtc,
-      scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
-    };
+      // 3. Check validity interval (TTL slot) expiry against live chain tip
+      let slotQueryErrorDetail: string | null = null;
+      if (rec.inspection.ttlSlot !== null && typeof provider.get === "function") {
+        try {
+          const latestBlock = (await provider.get("blocks/latest")) as { slot?: number | string };
+          const currentSlot = Number(latestBlock?.slot ?? NaN);
+          const ttlSlot = Number(rec.inspection.ttlSlot);
+          if (!Number.isFinite(currentSlot) || currentSlot <= 0) {
+            slotQueryErrorDetail = "Provider returned invalid or non-positive latest block slot.";
+          } else if (Number.isFinite(ttlSlot) && currentSlot > ttlSlot) {
+            // Final TXID check after observing chain slot > ttlSlot
+            const lateCheck = await checkTxStatus();
+            const postLateGuard = guardPostAwaitState();
+            if (postLateGuard) return postLateGuard;
+
+            if (lateCheck.kind === "FOUND") {
+              this.markConfirmed(rec.preflightId, {
+                blockHash: lateCheck.info.block ?? null,
+                slot:
+                  typeof lateCheck.info.slot === "number"
+                    ? lateCheck.info.slot
+                    : Number(lateCheck.info.slot ?? 0) || null,
+              });
+              return {
+                preflightId: rec.preflightId,
+                txHash,
+                previousStatus: prevStatus,
+                newStatus: "CONFIRMED",
+                outcome: "CONFIRMED",
+                locksReleased: true,
+                reason: `Transaction ${txHash} confirmed before validity deadline; locks released.`,
+                reconciledAtUtc: nowUtc,
+                scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
+              };
+            }
+
+            if (lateCheck.kind === "AMBIGUOUS_ERROR") {
+              rec.reconciledAtMs = Date.now();
+              return {
+                preflightId: rec.preflightId,
+                txHash,
+                previousStatus: prevStatus,
+                newStatus: rec.status,
+                outcome: "PROVIDER_AMBIGUOUS_LOCK_RETAINED",
+                locksReleased: false,
+                reason: `Chain tip slot (${currentSlot}) passed TTL (${ttlSlot}), but final TXID verification failed [${lateCheck.errorCode}]: ${lateCheck.detail} Locks retained conservatively.`,
+                reconciledAtUtc: nowUtc,
+                scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
+              };
+            }
+
+            this.markRejected(
+              rec.preflightId,
+              `RECONCILED_TTL_EXPIRED_UNCONFIRMED: chain slot ${currentSlot} passed validity TTL slot ${ttlSlot} with clean TXID NOT_FOUND.`,
+              true,
+            );
+            return {
+              preflightId: rec.preflightId,
+              txHash,
+              previousStatus: prevStatus,
+              newStatus: "REJECTED",
+              outcome: "EXPIRED_UNCONFIRMED_RELEASED",
+              locksReleased: true,
+              reason: `Transaction validity interval expired (current slot ${currentSlot} > TTL ${ttlSlot}) with clean TXID absence; transaction can never be accepted by ledger and locks were safely released.`,
+              reconciledAtUtc: nowUtc,
+              scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
+            };
+          }
+        } catch (err) {
+          slotQueryErrorDetail = err instanceof Error ? err.message : "Latest block lookup failed";
+        }
+      }
+
+      // 4. If secondary provider queries failed -> explicitly report PROVIDER_AMBIGUOUS_LOCK_RETAINED
+      if (!utxoQuerySucceeded || slotQueryErrorDetail) {
+        rec.reconciledAtMs = Date.now();
+        return {
+          preflightId: rec.preflightId,
+          txHash,
+          previousStatus: prevStatus,
+          newStatus: rec.status,
+          outcome: "PROVIDER_AMBIGUOUS_LOCK_RETAINED",
+          locksReleased: false,
+          reason: `Transaction ${txHash} not yet indexed and secondary verification was inconclusive (${[utxoErrorDetail, slotQueryErrorDetail].filter(Boolean).join("; ")}). Locks retained conservatively.`,
+          reconciledAtUtc: nowUtc,
+          scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
+        };
+      }
+
+      // 5. Cleanly not yet indexed, inputs still unspent, validity window open -> retain locks!
+      rec.reconciledAtMs = Date.now();
+      return {
+        preflightId: rec.preflightId,
+        txHash,
+        previousStatus: prevStatus,
+        newStatus: rec.status,
+        outcome: "STILL_PENDING_LOCK_RETAINED",
+        locksReleased: false,
+        reason: `Transaction ${txHash} is not yet indexed on-chain, its inputs remain unspent, and its validity window has not elapsed. Locks retained conservatively to prevent double-submit.`,
+        reconciledAtUtc: nowUtc,
+        scopeDisclosure: SINGLE_INSTANCE_LOCK_SCOPE_DISCLOSURE,
+      };
+    } finally {
+      this.reconcilingIds.delete(rec.preflightId);
+    }
   }
 
   /** Backwards-compatible alias */

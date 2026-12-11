@@ -448,6 +448,21 @@ export const RiskSentinelView: React.FC<RiskSentinelViewProps> = ({
               </div>
             )}
 
+          {currentAssessment.deterministicFinancialFacts && (
+            <div
+              className="card-elevated"
+              style={{ marginBottom: 14, borderLeft: "3px solid var(--accent-blue)" }}
+              data-testid="sentinel-deterministic-facts"
+            >
+              <h4 style={{ margin: "0 0 6px 0" }}>
+                Deterministic Financial Facts (Authoritative · Separated from Advisory AI)
+              </h4>
+              <p className="mono" style={{ margin: 0, fontSize: "0.84rem" }}>
+                {currentAssessment.deterministicFinancialFacts.summaryLine}
+              </p>
+            </div>
+          )}
+
           <div className="grid-2" style={{ marginBottom: 14 }}>
             <div className="card-elevated">
               <h4 style={{ margin: "0 0 8px 0" }}>Layer A — Deterministic Risk Engine</h4>

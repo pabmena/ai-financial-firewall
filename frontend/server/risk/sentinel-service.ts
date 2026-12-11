@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 
 import type {
   AiProviderStatus,
+  DeterministicFinancialFacts,
   HistoricalEventStatus,
   RiskAssessmentResult,
   RiskRecommendation,
@@ -776,6 +777,18 @@ export class AiRiskSentinelService {
       }
     }
 
+    // Record security event when grounding/memo-echo already downgraded output to AI_UNTRUSTED_OUTPUT
+    if (aiAssessment.status === "AI_UNTRUSTED_OUTPUT" && !isSynthetic) {
+      this.recordSecurityEvent({
+        kind: "UNTRUSTED_AI_OUTPUT",
+        vaultPolicyId: enrichedInput.vaultPolicyId,
+        summary:
+          aiAssessment.untrustedReason ??
+          aiAssessment.degradedReason ??
+          "AI output downgraded to AI_UNTRUSTED_OUTPUT.",
+      });
+    }
+
     let finalSeverity: RiskSeverity = det.severity;
     let finalRecommendation: RiskRecommendation = det.recommendation;
 
@@ -798,6 +811,46 @@ export class AiRiskSentinelService {
 
     const aiStatus: AiProviderStatus = det.stale ? "STALE_ASSESSMENT" : aiAssessment.status;
 
+    const curCap = enrichedInput.vaultCapitalLovelace;
+    const reqAmt = enrichedInput.requestedAmountLovelace;
+    const curMaob = enrichedInput.remainingMaobLovelace;
+    const projCap =
+      enrichedInput.operation === "spend" && curCap >= reqAmt
+        ? curCap - reqAmt
+        : enrichedInput.operation === "deposit"
+          ? curCap + reqAmt
+          : enrichedInput.operation === "recover"
+            ? 0n
+            : curCap;
+    const projMaob =
+      enrichedInput.operation === "spend" && curMaob >= reqAmt
+        ? curMaob - reqAmt
+        : enrichedInput.operation === "renew_budget"
+          ? reqAmt
+          : enrichedInput.operation === "recover"
+            ? 0n
+            : curMaob;
+    const fmtAda = (v: bigint) => (Number(v / 10_000n) / 100).toFixed(2).replace(/\.00$/, "");
+    const executionStage: DeterministicFinancialFacts["executionStage"] =
+      enrichedInput.provenanceBreakdown?.ledgerConfirmedTransaction?.confirmed
+        ? "LEDGER_CONFIRMED"
+        : enrichedInput.preflightId
+          ? "PREFLIGHT_UNEXECUTED"
+          : "ADVISORY_READ_ONLY";
+    const deterministicFinancialFacts: DeterministicFinancialFacts = {
+      operation: enrichedInput.operation,
+      executionStage,
+      currentVaultCapitalLovelace: curCap.toString(),
+      projectedVaultCapitalLovelace: projCap.toString(),
+      initialEpochMaobLovelace: enrichedInput.initialMaobLovelace.toString(),
+      currentRemainingMaobLovelace: curMaob.toString(),
+      projectedRemainingMaobLovelace: projMaob.toString(),
+      requestedAmountLovelace: reqAmt.toString(),
+      authorizationEpoch: enrichedInput.authorizationEpoch,
+      recipientAddress: enrichedInput.recipientAddress ?? null,
+      summaryLine: `${executionStage}: Current capital ${fmtAda(curCap)} tADA (projected ${fmtAda(projCap)} tADA) · Current remaining MAOB ${fmtAda(curMaob)} tADA (projected ${fmtAda(projMaob)} tADA) · Requested ${enrichedInput.operation} ${fmtAda(reqAmt)} tADA · Epoch ${enrichedInput.authorizationEpoch}.`,
+    };
+
     return {
       requestId: enrichedInput.requestId,
       severity: finalSeverity,
@@ -819,6 +872,7 @@ export class AiRiskSentinelService {
       deterministicScore: det.score,
       deterministicSeverity: det.severity,
       deterministicRecommendation: det.recommendation,
+      deterministicFinancialFacts,
       aiStatus,
       aiAssessment,
       onChainValidation: {

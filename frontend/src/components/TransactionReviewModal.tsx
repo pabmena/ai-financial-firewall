@@ -184,6 +184,21 @@ export const TransactionReviewModal: React.FC<TransactionReviewModalProps> = ({
             )}
 
             <div style={{ fontSize: "0.86rem", display: "grid", gap: 6 }}>
+              {risk.deterministicFinancialFacts && (
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                  data-testid="tx-risk-deterministic-facts"
+                >
+                  <strong>Deterministic Financial Facts (Authoritative · Pre-Signature):</strong>{" "}
+                  <span className="mono">{risk.deterministicFinancialFacts.summaryLine}</span>
+                </div>
+              )}
+
               <div>
                 <strong>Layer A — Deterministic Baseline:</strong> {risk.explanation}
               </div>
